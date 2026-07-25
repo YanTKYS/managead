@@ -14,22 +14,20 @@ public static class LogReader
         if (maxRows <= 0)
             return Array.Empty<LogEntry>();
 
-        // 循環バッファで末尾 maxRows 行だけ保持する（巨大ログでも全行メモリ展開しない）
-        var buffer = new string[maxRows];
-        int written = 0;
+        // 末尾 maxRows 行だけ保持する。巨大ログでも全行メモリ展開せず、
+        // maxRows が過大に設定されていても実際の行数分しか確保しない。
+        var tail = new Queue<string>();
 
         foreach (var line in File.ReadLines(filePath))
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
-            buffer[written % maxRows] = line;
-            written++;
+            tail.Enqueue(line);
+            if (tail.Count > maxRows) tail.Dequeue();
         }
 
-        var count = Math.Min(written, maxRows);
-        var start = written <= maxRows ? 0 : written % maxRows;
-        var result = new List<LogEntry>(count);
-        for (var i = 0; i < count; i++)
-            result.Add(ParseLine(buffer[(start + i) % maxRows]));
+        var result = new List<LogEntry>(tail.Count);
+        foreach (var line in tail)
+            result.Add(ParseLine(line));
 
         return result;
     }

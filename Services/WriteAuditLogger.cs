@@ -7,8 +7,6 @@ namespace ManageAdTool.Services;
 
 public class WriteAuditLogger
 {
-    // TODO: アセンブリバージョン（Assembly.GetExecutingAssembly().GetName().Version）から取得する方式に移行する
-    private const string AppVersion = "1.0.0";
     private readonly string _path;
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
@@ -32,7 +30,7 @@ public class WriteAuditLogger
             {
                 timestamp = DateTimeOffset.Now,
                 operationId = entry.OperationId,
-                appVersion = AppVersion,
+                appVersion = AppInfo.Version,
                 serviceMode = entry.ServiceMode,
                 executor = entry.Executor,
                 machineName = entry.MachineName,

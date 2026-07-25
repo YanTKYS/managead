@@ -18,7 +18,6 @@ public partial class MainWindow : Window
     private readonly IAdComputerAttributeWriteService? _computerWriteService;
     private readonly IAdGroupMemberWriteService? _groupWriteService;
     private readonly UserEditPolicyService _policyService = new();
-    private readonly UserAttributeCompareUseCase _useCase;
     private readonly ReferenceAuditLogger _auditLogger;
     private readonly AuthAuditLogger _authAuditLogger;
     private readonly WriteAuditLogger _writeAuditLogger;
@@ -53,6 +52,8 @@ public partial class MainWindow : Window
     private IReadOnlyList<AdUser> _lastInactiveUsers = Array.Empty<AdUser>();
     private IReadOnlyList<AdComputer> _lastInactiveComputers = Array.Empty<AdComputer>();
     private int _lastInactiveDays = 90;
+    // CSV出力は「最後に検索した対象」を出力する。コンボボックスの現在値は検索後に変更されている可能性がある。
+    private bool _lastInactiveWasComputer;
 
     private static readonly string Executor =
         $"{Environment.UserDomainName}\\{Environment.UserName}";
@@ -69,7 +70,6 @@ public partial class MainWindow : Window
         _writeService = isReadOnly ? new DirectoryServicesAdUserAttributeWriteService() : null;
         _computerWriteService = isReadOnly ? new DirectoryServicesAdComputerAttributeWriteService() : null;
         _groupWriteService = isReadOnly ? new DirectoryServicesAdGroupMemberWriteService() : null;
-        _useCase = new UserAttributeCompareUseCase(_ad);
         _auditLogger = new ReferenceAuditLogger(_policy.LogPath, Executor, Environment.MachineName);
         _authAuditLogger = new AuthAuditLogger(_policy.LogPath);
         _writeAuditLogger = new WriteAuditLogger(_policy.LogPath);
@@ -105,12 +105,128 @@ public partial class MainWindow : Window
         }
     }
 
+    protected override void OnClosed(EventArgs e)
+    {
+        _sessionTimer.Stop();
+        _sessionTimer.Tick -= SessionTimer_Tick;
+        base.OnClosed(e);
+    }
+
     private void SessionTimer_Tick(object? sender, EventArgs e)
     {
         _vm.RefreshSessionStatus();
         if (_selected is not null) EvaluateEditability();
         if (_selectedComputer is not null) EvaluateComputerEditability();
         if (_selectedGroup is not null) EvaluateGroupEditability();
+    }
+
+    // ── 更新フロー共通処理（ユーザー／コンピュータ／グループの3タブで共有） ──────────
+
+    /// <summary>再認証で確認できた資格情報。パスワードは呼び出し元で即時使用し、永続化しない。</summary>
+    private sealed record ReAuthorizedEditor(string DomainUser, string Password, string EditorUser);
+
+    /// <summary>
+    /// 限定更新の前段（再認証ダイアログ → 認証 → Domain Admins 確認 → 編集セッションユーザーとの一致確認）。
+    /// 失敗・キャンセル時は画面と認証ログに記録して null を返す。
+    /// </summary>
+    private ReAuthorizedEditor? TryReAuthenticateForWrite()
+    {
+        var reAuthDlg = new ReAuthDialog(_vm.CurrentEditorUser) { Owner = this };
+        if (reAuthDlg.ShowDialog() != true) return null;
+
+        var domainUser = reAuthDlg.DomainUser!;
+        var password = reAuthDlg.Password!;
+
+        try
+        {
+            Mouse.OverrideCursor = Cursors.Wait;
+            var authResult = _authService.TryAuthenticate(domainUser, password, _policy);
+
+            if (!authResult.AuthSucceeded)
+            {
+                OutputBox.Text = "再認証に失敗しました。ユーザー名またはパスワードを確認してください。";
+                _authAuditLogger.Log("ReAuthFailed", domainUser, success: false, authResult.ErrorMessage ?? string.Empty);
+                return null;
+            }
+
+            if (!authResult.IsDomainAdmin)
+            {
+                OutputBox.Text = $"再認証したユーザー（{authResult.ResolvedUser}）は Domain Admins のメンバーではありません。";
+                _authAuditLogger.Log("ReAuthDenied", authResult.ResolvedUser, success: false, "Domain Admins 非メンバー");
+                return null;
+            }
+
+            if (!string.Equals(authResult.ResolvedUser, _vm.CurrentEditorUser, StringComparison.OrdinalIgnoreCase))
+            {
+                OutputBox.Text = "再認証ユーザーと編集セッションユーザーが一致しません。ログアウトして再度ログインしてください。";
+                _authAuditLogger.Log("ReAuthUserMismatch", authResult.ResolvedUser, success: false,
+                    $"session={_vm.CurrentEditorUser} reauth={authResult.ResolvedUser}");
+                return null;
+            }
+
+            return new ReAuthorizedEditor(domainUser, password, authResult.ResolvedUser);
+        }
+        finally
+        {
+            Mouse.OverrideCursor = null;
+        }
+    }
+
+    /// <summary>監査ログが記録できない状態のとき、更新を続行してよいか確認する。</summary>
+    private bool ConfirmProceedWithoutAuditLog()
+    {
+        if (_logPathWritable) return true;
+
+        var proceed = MessageBox.Show(
+            $"監査ログディレクトリへの書き込みができません。\n({Path.GetDirectoryName(_policy.LogPath)})\n\n更新を実行すると監査ログ（write-audit.jsonl）が記録されません。\n続行しますか？",
+            "監査ログ警告", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        return proceed == MessageBoxResult.Yes;
+    }
+
+    /// <summary>
+    /// 保存ダイアログを出して CSV（UTF-8 BOM 付き）を書き出す。
+    /// 書き込み失敗はメッセージと参照ログに記録し、アプリを終了させない。
+    /// </summary>
+    private void ExportCsv(string title, string defaultFileName, string csvContent,
+        string auditAction, int rowCount, string successMessagePrefix)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = title,
+            Filter = "CSV files (*.csv)|*.csv|All files (*.*)|*.*",
+            FileName = defaultFileName
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        try
+        {
+            File.WriteAllText(dialog.FileName, csvContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+        }
+        catch (Exception ex)
+        {
+            OutputBox.Text = "CSV出力に失敗しました。保存先のアクセス権限またはパスを確認してください。";
+            _auditLogger.Log(auditAction, dialog.FileName, 0, success: false, FormatErrorForLog(ex));
+            return;
+        }
+
+        OutputBox.Text = $"{successMessagePrefix}: {dialog.FileName}";
+        _auditLogger.Log(auditAction, dialog.FileName, rowCount, success: true);
+    }
+
+    /// <summary>クリップボードは他プロセスがロックしていると例外になるため、失敗しても操作を止めない。</summary>
+    private void CopyToClipboard(string text, string successMessage = "")
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+
+        try
+        {
+            Clipboard.SetText(text);
+            if (!string.IsNullOrEmpty(successMessage)) OutputBox.Text = successMessage;
+        }
+        catch (Exception ex)
+        {
+            OutputBox.Text = $"クリップボードにコピーできませんでした（他のアプリが使用中の可能性があります）。\n{ex.Message}";
+        }
     }
 
     private void Login_Click(object sender, RoutedEventArgs e)
@@ -121,7 +237,10 @@ public partial class MainWindow : Window
 
         if (!_vm.IsAuthSupported)
         {
-            OutputBox.Text = "InMemory モードでは認証は使用できません";
+            // 認証が使えない理由を切り分けて案内する（モードの問題か、設定不足か）。
+            OutputBox.Text = _vm.IsReadOnlyMode
+                ? "認証設定が未構成のためログインできません。appsettings.json の EditorAuthMode（DomainAdmins）と AdminGroupDn を確認してください。"
+                : "InMemory モードでは認証は使用できません（DirectoryReadOnly モードで起動してください）";
             return;
         }
 
@@ -359,7 +478,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             OutputBox.Text = "ユーザー検索に失敗しました。ネットワーク接続を確認してください。";
-            _ = FormatErrorForLog(ex);
+            _auditLogger.Log("GroupAddUserLookup", sam, 0, success: false, FormatErrorForLog(ex));
         }
         finally
         {
@@ -465,7 +584,9 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_selectedGroup is null) return;
+        // 実行中に選択が変わっても同じ対象を扱うためローカルに退避する。
+        var group = _selectedGroup;
+        if (group is null) return;
 
         if (_groupAddStaging.Count == 0 && _groupRemoveStaging.Count == 0)
         {
@@ -473,65 +594,27 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!_logPathWritable)
-        {
-            var proceed = MessageBox.Show(
-                $"監査ログディレクトリへの書き込みができません。\n({Path.GetDirectoryName(_policy.LogPath)})\n\n更新を実行すると監査ログ（write-audit.jsonl）が記録されません。\n続行しますか？",
-                "監査ログ警告", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-            if (proceed != MessageBoxResult.Yes) return;
-        }
+        if (!ConfirmProceedWithoutAuditLog()) return;
 
-        var reAuthDlg = new ReAuthDialog(_vm.CurrentEditorUser) { Owner = this };
-        if (reAuthDlg.ShowDialog() != true) return;
-
-        var reAuthUser = reAuthDlg.DomainUser!;
-        var reAuthPassword = reAuthDlg.Password!;
+        var reAuth = TryReAuthenticateForWrite();
+        if (reAuth is null) return;
 
         try
         {
-            Mouse.OverrideCursor = Cursors.Wait;
-            var authResult = _authService.TryAuthenticate(reAuthUser, reAuthPassword, _policy);
-
-            if (!authResult.AuthSucceeded)
-            {
-                OutputBox.Text = "再認証に失敗しました。ユーザー名またはパスワードを確認してください。";
-                _authAuditLogger.Log("ReAuthFailed", reAuthUser, success: false, authResult.ErrorMessage ?? string.Empty);
-                return;
-            }
-
-            if (!authResult.IsDomainAdmin)
-            {
-                OutputBox.Text = $"再認証したユーザー（{authResult.ResolvedUser}）は Domain Admins のメンバーではありません。";
-                _authAuditLogger.Log("ReAuthDenied", authResult.ResolvedUser, success: false, "Domain Admins 非メンバー");
-                return;
-            }
-
-            if (!string.Equals(authResult.ResolvedUser, _vm.CurrentEditorUser, StringComparison.OrdinalIgnoreCase))
-            {
-                OutputBox.Text = "再認証ユーザーと編集セッションユーザーが一致しません。ログアウトして再度ログインしてください。";
-                _authAuditLogger.Log("ReAuthUserMismatch", authResult.ResolvedUser, success: false,
-                    $"session={_vm.CurrentEditorUser} reauth={authResult.ResolvedUser}");
-                return;
-            }
-
-            Mouse.OverrideCursor = null;
-
-            var ouMatched = _policy.EditableGroupOuDns.Any(ou => IsUnderOu(_selectedGroup.DistinguishedName, ou));
+            var ouMatched = _policy.EditableGroupOuDns.Any(ou => IsUnderOu(group.DistinguishedName, ou));
             if (!ouMatched)
             {
                 OutputBox.Text = "対象グループが EditableGroupOuDns の許可OU外のため更新できません。";
-                LogGroupWriteFailure(_selectedGroup.Name, _selectedGroup.DistinguishedName, authResult.ResolvedUser,
-                    "許可OU外", false);
+                LogGroupWriteFailure(group.Name, group.DistinguishedName, reAuth.EditorUser, "許可OU外", false);
                 return;
             }
 
-            var isProtectedByDn = _policy.ProtectedGroupDns.Any(dn => string.Equals(dn, _selectedGroup.DistinguishedName, StringComparison.OrdinalIgnoreCase));
-            var isProtectedByName = _policy.ProtectedGroupNames.Any(n => string.Equals(n, _selectedGroup.Name, StringComparison.OrdinalIgnoreCase));
+            var isProtectedByDn = _policy.ProtectedGroupDns.Any(dn => string.Equals(dn, group.DistinguishedName, StringComparison.OrdinalIgnoreCase));
+            var isProtectedByName = _policy.ProtectedGroupNames.Any(n => string.Equals(n, group.Name, StringComparison.OrdinalIgnoreCase));
             if (isProtectedByDn || isProtectedByName)
             {
                 OutputBox.Text = "対象グループは ProtectedGroupDns / ProtectedGroupNames により保護されているため更新できません。";
-                LogGroupWriteFailure(_selectedGroup.Name, _selectedGroup.DistinguishedName, authResult.ResolvedUser,
-                    "保護グループ", false);
+                LogGroupWriteFailure(group.Name, group.DistinguishedName, reAuth.EditorUser, "保護グループ", false);
                 return;
             }
 
@@ -539,8 +622,8 @@ public partial class MainWindow : Window
             var removeDisplayTexts = _groupRemoveStaging.Select(u => $"削除: {u.Sam}（{u.DisplayName}）").ToList();
 
             var confirmDlg = new ConfirmGroupMemberUpdateDialog(
-                _selectedGroup.Name, _selectedGroup.DistinguishedName,
-                authResult.ResolvedUser, Executor, Environment.MachineName,
+                group.Name, group.DistinguishedName,
+                reAuth.EditorUser, Executor, Environment.MachineName,
                 addDisplayTexts, removeDisplayTexts) { Owner = this };
             if (confirmDlg.ShowDialog() != true) return;
 
@@ -549,21 +632,19 @@ public partial class MainWindow : Window
             AdGroupDetail? currentDetail;
             try
             {
-                currentDetail = _ad.GetGroupDetail(_selectedGroup.DistinguishedName);
+                currentDetail = _ad.GetGroupDetail(group.DistinguishedName);
             }
             catch (Exception ex)
             {
                 OutputBox.Text = "更新前のグループ情報取得に失敗しました。ネットワーク接続を確認してください。";
-                LogGroupWriteFailure(_selectedGroup.Name, _selectedGroup.DistinguishedName, authResult.ResolvedUser,
-                    FormatErrorForLog(ex), false);
+                LogGroupWriteFailure(group.Name, group.DistinguishedName, reAuth.EditorUser, FormatErrorForLog(ex), false);
                 return;
             }
 
             if (currentDetail is null)
             {
                 OutputBox.Text = "更新対象グループがADに見つかりません。更新を中止しました。";
-                LogGroupWriteFailure(_selectedGroup.Name, _selectedGroup.DistinguishedName, authResult.ResolvedUser,
-                    "対象グループがADに存在しない", false);
+                LogGroupWriteFailure(group.Name, group.DistinguishedName, reAuth.EditorUser, "対象グループがADに存在しない", false);
                 return;
             }
 
@@ -574,7 +655,7 @@ public partial class MainWindow : Window
                 if (currentMemberSams.Contains(staged.Sam))
                 {
                     OutputBox.Text = $"「{staged.Sam}」は既にグループメンバーです（AD現在値）。再度「差分確認」から実行してください。";
-                    LogGroupWriteFailure(_selectedGroup.Name, _selectedGroup.DistinguishedName, authResult.ResolvedUser,
+                    LogGroupWriteFailure(group.Name, group.DistinguishedName, reAuth.EditorUser,
                         $"整合性エラー: {staged.Sam} は既にメンバー", true);
                     return;
                 }
@@ -585,7 +666,7 @@ public partial class MainWindow : Window
                 if (!currentMemberSams.Contains(staged.Sam))
                 {
                     OutputBox.Text = $"「{staged.Sam}」はグループメンバーではありません（AD現在値）。再度「差分確認」から実行してください。";
-                    LogGroupWriteFailure(_selectedGroup.Name, _selectedGroup.DistinguishedName, authResult.ResolvedUser,
+                    LogGroupWriteFailure(group.Name, group.DistinguishedName, reAuth.EditorUser,
                         $"整合性エラー: {staged.Sam} はメンバーでない", true);
                     return;
                 }
@@ -598,20 +679,19 @@ public partial class MainWindow : Window
             try
             {
                 writeResult = _groupWriteService.UpdateGroupMembers(
-                    _selectedGroup.DistinguishedName, addDns, removeDns, reAuthUser, reAuthPassword);
+                    group.DistinguishedName, addDns, removeDns, reAuth.DomainUser, reAuth.Password);
             }
             catch (Exception ex)
             {
                 OutputBox.Text = "更新処理中にエラーが発生しました。監査ログを確認してください。";
-                LogGroupWriteFailure(_selectedGroup.Name, _selectedGroup.DistinguishedName, authResult.ResolvedUser,
-                    FormatErrorForLog(ex), true);
+                LogGroupWriteFailure(group.Name, group.DistinguishedName, reAuth.EditorUser, FormatErrorForLog(ex), true);
                 return;
             }
 
             if (!writeResult.Success)
             {
                 OutputBox.Text = $"更新に失敗しました。\n{writeResult.ErrorMessage}\n詳細は監査ログを確認してください。";
-                LogGroupWriteFailure(_selectedGroup.Name, _selectedGroup.DistinguishedName, authResult.ResolvedUser,
+                LogGroupWriteFailure(group.Name, group.DistinguishedName, reAuth.EditorUser,
                     writeResult.ErrorMessage ?? "不明なエラー", true);
                 return;
             }
@@ -625,31 +705,31 @@ public partial class MainWindow : Window
                 ServiceMode = _policy.ServiceMode,
                 Executor = Executor,
                 MachineName = Environment.MachineName,
-                EditorUser = authResult.ResolvedUser,
+                EditorUser = reAuth.EditorUser,
                 TargetType = "Group",
-                TargetName = _selectedGroup.Name,
+                TargetName = group.Name,
                 OperationName = "UpdateGroupMembers",
-                TargetSamAccountName = _selectedGroup.Name,
-                TargetDisplayName = _selectedGroup.Name,
-                TargetDn = _selectedGroup.DistinguishedName,
+                TargetSamAccountName = group.Name,
+                TargetDisplayName = group.Name,
+                TargetDn = group.DistinguishedName,
                 Changes = changes,
                 Success = true,
                 AllowedTargetOuMatched = true,
                 ExcludedAccountMatched = false
             };
             var auditSaved = _writeAuditLogger.Log(auditEntry);
-            _authAuditLogger.Log("WriteExecuted", authResult.ResolvedUser, success: true,
-                $"target={_selectedGroup.Name} targetType=Group adds={addDns.Count} removes={removeDns.Count}");
+            _authAuditLogger.Log("WriteExecuted", reAuth.EditorUser, success: true,
+                $"target={group.Name} targetType=Group adds={addDns.Count} removes={removeDns.Count}");
 
             if (!auditSaved)
-                _authAuditLogger.Log("WriteAuditSaveFailed", authResult.ResolvedUser, success: false,
-                    $"target={_selectedGroup.Name} write-audit.jsonl への保存失敗");
+                _authAuditLogger.Log("WriteAuditSaveFailed", reAuth.EditorUser, success: false,
+                    $"target={group.Name} write-audit.jsonl への保存失敗");
 
             ClearGroupStaging();
             _vm.SetGroupPendingReady(false);
 
             AdGroupDetail? verifiedDetail = null;
-            try { verifiedDetail = _ad.GetGroupDetail(_selectedGroup.DistinguishedName); } catch { }
+            try { verifiedDetail = _ad.GetGroupDetail(group.DistinguishedName); } catch { }
 
             if (verifiedDetail is not null)
             {
@@ -659,7 +739,7 @@ public partial class MainWindow : Window
                 GroupOtherMembersBox.Text = FormatGroupOtherMembers(verifiedDetail);
             }
 
-            OutputBox.Text = BuildGroupSuccessOutput(_selectedGroup.Name, _selectedGroup.DistinguishedName,
+            OutputBox.Text = BuildGroupSuccessOutput(group.Name, group.DistinguishedName,
                 changes, verifiedDetail, auditSaved);
         }
         finally
@@ -819,18 +899,18 @@ public partial class MainWindow : Window
     private void Preview_Click(object sender, RoutedEventArgs e)
     {
         if (!_vm.CanEdit || _selected is null) return;
-        _pending = _useCase.BuildChangeSet(_selected,
-            EditMailBox.Text.Trim(), EditDisplayNameBox.Text.Trim(),
-            EditSurnameBox.Text.Trim(), EditGivenNameBox.Text.Trim());
+        _pending = BuildUserChangeSet(_selected);
         _vm.SetPendingReady(_pending.Changes.Count > 0);
         OutputBox.Text = FormatChangePreview(_pending, "差分確認");
     }
 
+    private ChangeSet BuildUserChangeSet(AdUser user)
+        => _ad.BuildChangeSet(user,
+            EditMailBox.Text.Trim(), EditDisplayNameBox.Text.Trim(),
+            EditSurnameBox.Text.Trim(), EditGivenNameBox.Text.Trim());
+
     private void CopyRevertMemo_Click(object sender, RoutedEventArgs e)
-    {
-        if (!string.IsNullOrWhiteSpace(_revertMemoText))
-            Clipboard.SetText(_revertMemoText);
-    }
+        => CopyToClipboard(_revertMemoText);
 
     private void Execute_Click(object sender, RoutedEventArgs e)
     {
@@ -852,20 +932,14 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_selected is null) return;
+        // 実行中に選択が変わっても同じ対象を扱うためローカルに退避する。
+        var selectedUser = _selected;
+        if (selectedUser is null) return;
 
         // 監査ログディレクトリへの書き込み不可の場合は事前に警告する
-        if (!_logPathWritable)
-        {
-            var proceed = MessageBox.Show(
-                $"監査ログディレクトリへの書き込みができません。\n({Path.GetDirectoryName(_policy.LogPath)})\n\n更新を実行すると監査ログ（write-audit.jsonl）が記録されません。\n続行しますか？",
-                "監査ログ警告", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-            if (proceed != MessageBoxResult.Yes) return;
-        }
+        if (!ConfirmProceedWithoutAuditLog()) return;
 
-        var changeSet = _useCase.BuildChangeSet(_selected,
-            EditMailBox.Text.Trim(), EditDisplayNameBox.Text.Trim(),
-            EditSurnameBox.Text.Trim(), EditGivenNameBox.Text.Trim());
+        var changeSet = BuildUserChangeSet(selectedUser);
 
         var emptyUpdates = changeSet.Changes.Where(c => string.IsNullOrWhiteSpace(c.After)).ToList();
         if (emptyUpdates.Count > 0)
@@ -881,45 +955,14 @@ public partial class MainWindow : Window
             return;
         }
 
-        var reAuthDlg = new ReAuthDialog(_vm.CurrentEditorUser) { Owner = this };
-        if (reAuthDlg.ShowDialog() != true) return;
-
-        var reAuthUser = reAuthDlg.DomainUser!;
-        // パスワードは認証と書き込みに即時使用し、finally 終了後に参照を切る。永続化しない。
-        var reAuthPassword = reAuthDlg.Password!;
+        var reAuth = TryReAuthenticateForWrite();
+        if (reAuth is null) return;
 
         try
         {
-            Mouse.OverrideCursor = Cursors.Wait;
-            var authResult = _authService.TryAuthenticate(reAuthUser, reAuthPassword, _policy);
-
-            if (!authResult.AuthSucceeded)
-            {
-                OutputBox.Text = "再認証に失敗しました。ユーザー名またはパスワードを確認してください。";
-                _authAuditLogger.Log("ReAuthFailed", reAuthUser, success: false, authResult.ErrorMessage ?? string.Empty);
-                return;
-            }
-
-            if (!authResult.IsDomainAdmin)
-            {
-                OutputBox.Text = $"再認証したユーザー（{authResult.ResolvedUser}）は Domain Admins のメンバーではありません。";
-                _authAuditLogger.Log("ReAuthDenied", authResult.ResolvedUser, success: false, "Domain Admins 非メンバー");
-                return;
-            }
-
-            if (!string.Equals(authResult.ResolvedUser, _vm.CurrentEditorUser, StringComparison.OrdinalIgnoreCase))
-            {
-                OutputBox.Text = "再認証ユーザーと編集セッションユーザーが一致しません。ログアウトして再度ログインしてください。";
-                _authAuditLogger.Log("ReAuthUserMismatch", authResult.ResolvedUser, success: false,
-                    $"session={_vm.CurrentEditorUser} reauth={authResult.ResolvedUser}");
-                return;
-            }
-
-            Mouse.OverrideCursor = null;
-
             var confirmDlg = new ConfirmUpdateDialog(
-                changeSet, _selected.DistinguishedName, _selected.DisplayName,
-                authResult.ResolvedUser, Executor, Environment.MachineName) { Owner = this };
+                changeSet, selectedUser.DistinguishedName, selectedUser.DisplayName,
+                reAuth.EditorUser, Executor, Environment.MachineName) { Owner = this };
             if (confirmDlg.ShowDialog() != true) return;
 
             Mouse.OverrideCursor = Cursors.Wait;
@@ -927,19 +970,19 @@ public partial class MainWindow : Window
             AdUser? currentUser;
             try
             {
-                currentUser = _ad.GetUser(_selected.SamAccountName);
+                currentUser = _ad.GetUser(selectedUser.SamAccountName);
             }
             catch (Exception ex)
             {
                 OutputBox.Text = "更新前の情報取得に失敗しました。ネットワーク接続を確認してください。";
-                LogWriteFailure(changeSet, _selected.DistinguishedName, authResult.ResolvedUser, FormatErrorForLog(ex), false, false);
+                LogWriteFailure(changeSet, selectedUser.DistinguishedName, reAuth.EditorUser, FormatErrorForLog(ex), false, false);
                 return;
             }
 
             if (currentUser is null)
             {
                 OutputBox.Text = "更新対象ユーザーがADに見つかりません。更新を中止しました。";
-                LogWriteFailure(changeSet, _selected.DistinguishedName, authResult.ResolvedUser, "対象ユーザーがADに存在しない", false, false);
+                LogWriteFailure(changeSet, selectedUser.DistinguishedName, reAuth.EditorUser, "対象ユーザーがADに存在しない", false, false);
                 return;
             }
 
@@ -947,7 +990,7 @@ public partial class MainWindow : Window
             if (!ouMatched)
             {
                 OutputBox.Text = "対象ユーザーが許可OU外のため更新できません。（更新前の再確認結果）";
-                LogWriteFailure(changeSet, currentUser.DistinguishedName, authResult.ResolvedUser, "許可OU外（再取得確認）", false, false);
+                LogWriteFailure(changeSet, currentUser.DistinguishedName, reAuth.EditorUser, "許可OU外（再取得確認）", false, false);
                 return;
             }
 
@@ -955,7 +998,7 @@ public partial class MainWindow : Window
             if (excluded)
             {
                 OutputBox.Text = "対象ユーザーは除外アカウントのため更新できません。（更新前の再確認結果）";
-                LogWriteFailure(changeSet, currentUser.DistinguishedName, authResult.ResolvedUser, "除外アカウント（再取得確認）", true, true);
+                LogWriteFailure(changeSet, currentUser.DistinguishedName, reAuth.EditorUser, "除外アカウント（再取得確認）", true, true);
                 return;
             }
 
@@ -972,7 +1015,7 @@ public partial class MainWindow : Window
                 if (!string.Equals(adValue, change.Before, StringComparison.Ordinal))
                 {
                     OutputBox.Text = $"AD上の値が変更されているため更新を中止しました。\n再度「差分確認」から実行してください。\n（{change.Field}: AD現在値「{adValue}」/ 確認時点「{change.Before}」）";
-                    LogWriteFailure(changeSet, currentUser.DistinguishedName, authResult.ResolvedUser,
+                    LogWriteFailure(changeSet, currentUser.DistinguishedName, reAuth.EditorUser,
                         $"AD値不一致 ldap={change.LdapAttribute}", true, false);
                     return;
                 }
@@ -981,12 +1024,12 @@ public partial class MainWindow : Window
             UpdateResult writeResult;
             try
             {
-                writeResult = _writeService.UpdateUserAttributes(currentUser.DistinguishedName, changeSet, reAuthUser, reAuthPassword);
+                writeResult = _writeService.UpdateUserAttributes(currentUser.DistinguishedName, changeSet, reAuth.DomainUser, reAuth.Password);
             }
             catch (Exception ex)
             {
                 OutputBox.Text = "更新処理中にエラーが発生しました。監査ログを確認してください。";
-                LogWriteFailure(changeSet, currentUser.DistinguishedName, authResult.ResolvedUser,
+                LogWriteFailure(changeSet, currentUser.DistinguishedName, reAuth.EditorUser,
                     FormatErrorForLog(ex), true, false);
                 return;
             }
@@ -994,7 +1037,7 @@ public partial class MainWindow : Window
             if (!writeResult.Success)
             {
                 OutputBox.Text = $"更新に失敗しました。\n{writeResult.ErrorMessage}\n詳細は監査ログを確認してください。";
-                LogWriteFailure(changeSet, currentUser.DistinguishedName, authResult.ResolvedUser,
+                LogWriteFailure(changeSet, currentUser.DistinguishedName, reAuth.EditorUser,
                     writeResult.ErrorMessage ?? "不明なエラー", true, false);
                 return;
             }
@@ -1009,7 +1052,7 @@ public partial class MainWindow : Window
                 ServiceMode = _policy.ServiceMode,
                 Executor = Executor,
                 MachineName = Environment.MachineName,
-                EditorUser = authResult.ResolvedUser,
+                EditorUser = reAuth.EditorUser,
                 TargetSamAccountName = currentUser.SamAccountName,
                 TargetDisplayName = currentUser.DisplayName,
                 TargetDn = currentUser.DistinguishedName,
@@ -1027,11 +1070,11 @@ public partial class MainWindow : Window
                 ExcludedAccountMatched = false
             };
             var auditSaved = _writeAuditLogger.Log(auditEntry);
-            _authAuditLogger.Log("WriteExecuted", authResult.ResolvedUser, success: true,
+            _authAuditLogger.Log("WriteExecuted", reAuth.EditorUser, success: true,
                 $"target={currentUser.SamAccountName}");
 
             if (!auditSaved)
-                _authAuditLogger.Log("WriteAuditSaveFailed", authResult.ResolvedUser, success: false,
+                _authAuditLogger.Log("WriteAuditSaveFailed", reAuth.EditorUser, success: false,
                     $"target={currentUser.SamAccountName} write-audit.jsonl への保存失敗");
 
             _selected = verifiedUser ?? currentUser;
@@ -1113,7 +1156,7 @@ public partial class MainWindow : Window
     {
         var lines = new List<string>
         {
-            "戻し候補メモ (ManageAdTool v0.4.2)",
+            $"戻し候補メモ (ManageAdTool v{AppInfo.Version})",
             $"対象: {sam}（{displayName}）",
             $"記録日時: {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}",
             "戻し値:"
@@ -1151,29 +1194,20 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dialog = new SaveFileDialog
-        {
-            Title = "検索結果CSV出力",
-            Filter = "CSV files (*.csv)|*.csv|All files (*.*)|*.*",
-            FileName = $"ManageAdTool-Users-{DateTime.Now:yyyyMMdd-HHmmss}.csv"
-        };
-
-        if (dialog.ShowDialog(this) != true) return;
-
-        File.WriteAllText(dialog.FileName, BuildSearchResultsCsv(_lastSearchResults), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-        OutputBox.Text = $"検索結果CSVを出力しました: {dialog.FileName}";
-        _auditLogger.Log("UserSearchCsvExport", dialog.FileName, _lastSearchResults.Count, success: true);
+        ExportCsv(
+            title: "検索結果CSV出力",
+            defaultFileName: $"ManageAdTool-Users-{DateTime.Now:yyyyMMdd-HHmmss}.csv",
+            csvContent: BuildSearchResultsCsv(_lastSearchResults),
+            auditAction: "UserSearchCsvExport",
+            rowCount: _lastSearchResults.Count,
+            successMessagePrefix: "検索結果CSVを出力しました");
     }
 
     private void CopyGroups_Click(object sender, RoutedEventArgs e)
-    {
-        if (!string.IsNullOrWhiteSpace(GroupListBox.Text)) Clipboard.SetText(GroupListBox.Text);
-    }
+        => CopyToClipboard(GroupListBox.Text);
 
     private void CopyOutput_Click(object sender, RoutedEventArgs e)
-    {
-        if (!string.IsNullOrWhiteSpace(OutputBox.Text)) Clipboard.SetText(OutputBox.Text);
-    }
+        => CopyToClipboard(OutputBox.Text);
 
     private AdUserSearchCriteria BuildUserSearchCriteria()
         => new()
@@ -1347,16 +1381,10 @@ public partial class MainWindow : Window
     }
 
     private void CopyComputerRevertMemo_Click(object sender, RoutedEventArgs e)
-    {
-        if (!string.IsNullOrWhiteSpace(_computerRevertMemoText))
-            Clipboard.SetText(_computerRevertMemoText);
-    }
+        => CopyToClipboard(_computerRevertMemoText);
 
     private void CopyComputerGroups_Click(object sender, RoutedEventArgs e)
-    {
-        if (!string.IsNullOrWhiteSpace(ComputerGroupListBox.Text))
-            Clipboard.SetText(ComputerGroupListBox.Text);
-    }
+        => CopyToClipboard(ComputerGroupListBox.Text);
 
     private void ExportComputerSearchResults_Click(object sender, RoutedEventArgs e)
     {
@@ -1366,18 +1394,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dialog = new SaveFileDialog
-        {
-            Title = "コンピュータ検索結果CSV出力",
-            Filter = "CSV files (*.csv)|*.csv|All files (*.*)|*.*",
-            FileName = $"ManageAdTool-Computers-{DateTime.Now:yyyyMMdd-HHmmss}.csv"
-        };
-
-        if (dialog.ShowDialog(this) != true) return;
-
-        File.WriteAllText(dialog.FileName, BuildComputerSearchResultsCsv(_lastComputerSearchResults), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-        OutputBox.Text = $"コンピュータ検索結果CSVを出力しました: {dialog.FileName}";
-        _auditLogger.Log("ComputerSearchCsvExport", dialog.FileName, _lastComputerSearchResults.Count, success: true);
+        ExportCsv(
+            title: "コンピュータ検索結果CSV出力",
+            defaultFileName: $"ManageAdTool-Computers-{DateTime.Now:yyyyMMdd-HHmmss}.csv",
+            csvContent: BuildComputerSearchResultsCsv(_lastComputerSearchResults),
+            auditAction: "ComputerSearchCsvExport",
+            rowCount: _lastComputerSearchResults.Count,
+            successMessagePrefix: "コンピュータ検索結果CSVを出力しました");
     }
 
     private void ComputerExecute_Click(object sender, RoutedEventArgs e)
@@ -1400,17 +1423,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_selectedComputer is null) return;
+        // 実行中に選択が変わっても同じ対象を扱うためローカルに退避する。
+        var selectedComputer = _selectedComputer;
+        if (selectedComputer is null) return;
 
-        if (!_logPathWritable)
-        {
-            var proceed = MessageBox.Show(
-                $"監査ログディレクトリへの書き込みができません。\n({Path.GetDirectoryName(_policy.LogPath)})\n\n更新を実行すると監査ログ（write-audit.jsonl）が記録されません。\n続行しますか？",
-                "監査ログ警告", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-            if (proceed != MessageBoxResult.Yes) return;
-        }
+        if (!ConfirmProceedWithoutAuditLog()) return;
 
-        var changeSet = _ad.BuildComputerChangeSet(_selectedComputer, EditComputerDescriptionBox.Text.Trim());
+        var changeSet = _ad.BuildComputerChangeSet(selectedComputer, EditComputerDescriptionBox.Text.Trim());
 
         var emptyUpdates = changeSet.Changes.Where(c => string.IsNullOrWhiteSpace(c.After)).ToList();
         if (emptyUpdates.Count > 0)
@@ -1426,44 +1445,14 @@ public partial class MainWindow : Window
             return;
         }
 
-        var reAuthDlg = new ReAuthDialog(_vm.CurrentEditorUser) { Owner = this };
-        if (reAuthDlg.ShowDialog() != true) return;
-
-        var reAuthUser = reAuthDlg.DomainUser!;
-        var reAuthPassword = reAuthDlg.Password!;
+        var reAuth = TryReAuthenticateForWrite();
+        if (reAuth is null) return;
 
         try
         {
-            Mouse.OverrideCursor = Cursors.Wait;
-            var authResult = _authService.TryAuthenticate(reAuthUser, reAuthPassword, _policy);
-
-            if (!authResult.AuthSucceeded)
-            {
-                OutputBox.Text = "再認証に失敗しました。ユーザー名またはパスワードを確認してください。";
-                _authAuditLogger.Log("ReAuthFailed", reAuthUser, success: false, authResult.ErrorMessage ?? string.Empty);
-                return;
-            }
-
-            if (!authResult.IsDomainAdmin)
-            {
-                OutputBox.Text = $"再認証したユーザー（{authResult.ResolvedUser}）は Domain Admins のメンバーではありません。";
-                _authAuditLogger.Log("ReAuthDenied", authResult.ResolvedUser, success: false, "Domain Admins 非メンバー");
-                return;
-            }
-
-            if (!string.Equals(authResult.ResolvedUser, _vm.CurrentEditorUser, StringComparison.OrdinalIgnoreCase))
-            {
-                OutputBox.Text = "再認証ユーザーと編集セッションユーザーが一致しません。ログアウトして再度ログインしてください。";
-                _authAuditLogger.Log("ReAuthUserMismatch", authResult.ResolvedUser, success: false,
-                    $"session={_vm.CurrentEditorUser} reauth={authResult.ResolvedUser}");
-                return;
-            }
-
-            Mouse.OverrideCursor = null;
-
             var confirmDlg = new ConfirmComputerUpdateDialog(
-                changeSet, _selectedComputer.DistinguishedName, _selectedComputer.Name,
-                _selectedComputer.DnsHostName, authResult.ResolvedUser, Executor, Environment.MachineName) { Owner = this };
+                changeSet, selectedComputer.DistinguishedName, selectedComputer.Name,
+                selectedComputer.DnsHostName, reAuth.EditorUser, Executor, Environment.MachineName) { Owner = this };
             if (confirmDlg.ShowDialog() != true) return;
 
             Mouse.OverrideCursor = Cursors.Wait;
@@ -1471,19 +1460,19 @@ public partial class MainWindow : Window
             AdComputer? currentComputer;
             try
             {
-                currentComputer = _ad.GetComputer(_selectedComputer.Name);
+                currentComputer = _ad.GetComputer(selectedComputer.Name);
             }
             catch (Exception ex)
             {
                 OutputBox.Text = "更新前の情報取得に失敗しました。ネットワーク接続を確認してください。";
-                LogComputerWriteFailure(changeSet, _selectedComputer.DistinguishedName, authResult.ResolvedUser, FormatErrorForLog(ex), false, false);
+                LogComputerWriteFailure(changeSet, selectedComputer.DistinguishedName, reAuth.EditorUser, FormatErrorForLog(ex), false, false);
                 return;
             }
 
             if (currentComputer is null)
             {
                 OutputBox.Text = "更新対象コンピュータがADに見つかりません。更新を中止しました。";
-                LogComputerWriteFailure(changeSet, _selectedComputer.DistinguishedName, authResult.ResolvedUser, "対象コンピュータがADに存在しない", false, false);
+                LogComputerWriteFailure(changeSet, selectedComputer.DistinguishedName, reAuth.EditorUser, "対象コンピュータがADに存在しない", false, false);
                 return;
             }
 
@@ -1491,7 +1480,7 @@ public partial class MainWindow : Window
             if (!ouMatched)
             {
                 OutputBox.Text = "対象コンピュータが許可OU外のため更新できません。（更新前の再確認結果）";
-                LogComputerWriteFailure(changeSet, currentComputer.DistinguishedName, authResult.ResolvedUser, "許可OU外（再取得確認）", false, false);
+                LogComputerWriteFailure(changeSet, currentComputer.DistinguishedName, reAuth.EditorUser, "許可OU外（再取得確認）", false, false);
                 return;
             }
 
@@ -1499,7 +1488,7 @@ public partial class MainWindow : Window
             if (excluded)
             {
                 OutputBox.Text = "対象コンピュータは除外リストのため更新できません。（更新前の再確認結果）";
-                LogComputerWriteFailure(changeSet, currentComputer.DistinguishedName, authResult.ResolvedUser, "除外コンピュータ（再取得確認）", true, true);
+                LogComputerWriteFailure(changeSet, currentComputer.DistinguishedName, reAuth.EditorUser, "除外コンピュータ（再取得確認）", true, true);
                 return;
             }
 
@@ -1509,7 +1498,7 @@ public partial class MainWindow : Window
                 if (!string.Equals(adValue, change.Before, StringComparison.Ordinal))
                 {
                     OutputBox.Text = $"AD上の値が変更されているため更新を中止しました。\n再度「差分確認」から実行してください。\n（{change.Field}: AD現在値「{adValue}」/ 確認時点「{change.Before}」）";
-                    LogComputerWriteFailure(changeSet, currentComputer.DistinguishedName, authResult.ResolvedUser,
+                    LogComputerWriteFailure(changeSet, currentComputer.DistinguishedName, reAuth.EditorUser,
                         $"AD値不一致 ldap={change.LdapAttribute}", true, false);
                     return;
                 }
@@ -1518,12 +1507,12 @@ public partial class MainWindow : Window
             UpdateResult writeResult;
             try
             {
-                writeResult = _computerWriteService.UpdateComputerDescription(currentComputer.DistinguishedName, changeSet, reAuthUser, reAuthPassword);
+                writeResult = _computerWriteService.UpdateComputerDescription(currentComputer.DistinguishedName, changeSet, reAuth.DomainUser, reAuth.Password);
             }
             catch (Exception ex)
             {
                 OutputBox.Text = "更新処理中にエラーが発生しました。監査ログを確認してください。";
-                LogComputerWriteFailure(changeSet, currentComputer.DistinguishedName, authResult.ResolvedUser,
+                LogComputerWriteFailure(changeSet, currentComputer.DistinguishedName, reAuth.EditorUser,
                     FormatErrorForLog(ex), true, false);
                 return;
             }
@@ -1531,7 +1520,7 @@ public partial class MainWindow : Window
             if (!writeResult.Success)
             {
                 OutputBox.Text = $"更新に失敗しました。\n{writeResult.ErrorMessage}\n詳細は監査ログを確認してください。";
-                LogComputerWriteFailure(changeSet, currentComputer.DistinguishedName, authResult.ResolvedUser,
+                LogComputerWriteFailure(changeSet, currentComputer.DistinguishedName, reAuth.EditorUser,
                     writeResult.ErrorMessage ?? "不明なエラー", true, false);
                 return;
             }
@@ -1546,7 +1535,7 @@ public partial class MainWindow : Window
                 ServiceMode = _policy.ServiceMode,
                 Executor = Executor,
                 MachineName = Environment.MachineName,
-                EditorUser = authResult.ResolvedUser,
+                EditorUser = reAuth.EditorUser,
                 TargetType = "Computer",
                 TargetName = currentComputer.Name,
                 OperationName = "UpdateComputerDescription",
@@ -1564,11 +1553,11 @@ public partial class MainWindow : Window
                 ExcludedAccountMatched = false
             };
             var auditSaved = _writeAuditLogger.Log(auditEntry);
-            _authAuditLogger.Log("WriteExecuted", authResult.ResolvedUser, success: true,
+            _authAuditLogger.Log("WriteExecuted", reAuth.EditorUser, success: true,
                 $"target={currentComputer.Name} targetType=Computer");
 
             if (!auditSaved)
-                _authAuditLogger.Log("WriteAuditSaveFailed", authResult.ResolvedUser, success: false,
+                _authAuditLogger.Log("WriteAuditSaveFailed", reAuth.EditorUser, success: false,
                     $"target={currentComputer.Name} write-audit.jsonl への保存失敗");
 
             _selectedComputer = verifiedComputer ?? currentComputer;
@@ -1694,7 +1683,7 @@ public partial class MainWindow : Window
     {
         var lines = new List<string>
         {
-            "戻し候補メモ (ManageAdTool v0.5.0 - Computer)",
+            $"戻し候補メモ (ManageAdTool v{AppInfo.Version} - Computer)",
             $"対象コンピュータ: {computerName}",
             $"記録日時: {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}",
             "戻し値:"
@@ -1895,7 +1884,7 @@ public partial class MainWindow : Window
             MessageBox.Show("コピーするサマリーがありません。先に「変更予定サマリー生成」を実行してください。", "未生成", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
-        Clipboard.SetText(text);
+        CopyToClipboard(text);
     }
 
     private int CountOpAttrChanges()
@@ -1924,6 +1913,7 @@ public partial class MainWindow : Window
             Mouse.OverrideCursor = Cursors.Wait;
             _lastInactiveDays = days;
             var isComputer = InactiveTargetComboBox.SelectedIndex == 1;
+            _lastInactiveWasComputer = isComputer;
 
             if (isComputer)
             {
@@ -1966,7 +1956,8 @@ public partial class MainWindow : Window
 
     private void InactiveExportCsv_Click(object sender, RoutedEventArgs e)
     {
-        var isComputer = InactiveTargetComboBox.SelectedIndex == 1;
+        // 出力対象はコンボボックスの現在値ではなく「最後に検索した対象」に合わせる。
+        var isComputer = _lastInactiveWasComputer;
         if (isComputer && _lastInactiveComputers.Count == 0)
         {
             OutputBox.Text = "CSV出力できるコンピュータ結果がありません。先に検索してください。";
@@ -1979,20 +1970,15 @@ public partial class MainWindow : Window
         }
 
         var target = isComputer ? "Computers" : "Users";
-        var dialog = new SaveFileDialog
-        {
-            Title = "未ログイン確認CSV出力",
-            Filter = "CSV files (*.csv)|*.csv|All files (*.*)|*.*",
-            FileName = $"ManageAdTool-Inactive-{target}-{_lastInactiveDays}days-{DateTime.Now:yyyyMMdd-HHmmss}.csv"
-        };
-        if (dialog.ShowDialog(this) != true) return;
-
-        var csv = isComputer
-            ? BuildInactiveComputersCsv(_lastInactiveComputers)
-            : BuildInactiveUsersCsv(_lastInactiveUsers);
-        File.WriteAllText(dialog.FileName, csv, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-        OutputBox.Text = $"未ログイン確認CSVを出力しました: {dialog.FileName}";
-        _auditLogger.Log(isComputer ? "InactiveComputerCsvExport" : "InactiveUserCsvExport", dialog.FileName, isComputer ? _lastInactiveComputers.Count : _lastInactiveUsers.Count, true);
+        ExportCsv(
+            title: "未ログイン確認CSV出力",
+            defaultFileName: $"ManageAdTool-Inactive-{target}-{_lastInactiveDays}days-{DateTime.Now:yyyyMMdd-HHmmss}.csv",
+            csvContent: isComputer
+                ? BuildInactiveComputersCsv(_lastInactiveComputers)
+                : BuildInactiveUsersCsv(_lastInactiveUsers),
+            auditAction: isComputer ? "InactiveComputerCsvExport" : "InactiveUserCsvExport",
+            rowCount: isComputer ? _lastInactiveComputers.Count : _lastInactiveUsers.Count,
+            successMessagePrefix: "未ログイン確認CSVを出力しました");
     }
 
     private bool TryGetInactiveDays(out int days)
@@ -2097,8 +2083,7 @@ public partial class MainWindow : Window
             OutputBox.Text = "コピーできる結果がありません。先にシミュレーションを実行してください。";
             return;
         }
-        Clipboard.SetText(BuildGpoResultText(_lastGpoResults));
-        OutputBox.Text = "GPOシミュレーション結果をクリップボードにコピーしました";
+        CopyToClipboard(BuildGpoResultText(_lastGpoResults), "GPOシミュレーション結果をクリップボードにコピーしました");
     }
 
     private void GpoCopySimpleResults_Click(object sender, RoutedEventArgs e)
@@ -2108,8 +2093,7 @@ public partial class MainWindow : Window
             OutputBox.Text = "コピーできる結果がありません。先にシミュレーションを実行してください。";
             return;
         }
-        Clipboard.SetText(BuildGpoResultsPlainTable(_lastGpoResults));
-        OutputBox.Text = "GPOシミュレーション結果（CSV同等）をクリップボードにコピーしました";
+        CopyToClipboard(BuildGpoResultsPlainTable(_lastGpoResults), "GPOシミュレーション結果（CSV同等）をクリップボードにコピーしました");
     }
 
     private void GpoExportCsv_Click(object sender, RoutedEventArgs e)
@@ -2120,17 +2104,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dialog = new SaveFileDialog
-        {
-            Title = "GPOシミュレーション結果CSV出力",
-            Filter = "CSV files (*.csv)|*.csv|All files (*.*)|*.*",
-            FileName = $"ManageAdTool-GPO-{DateTime.Now:yyyyMMdd-HHmmss}.csv"
-        };
-        if (dialog.ShowDialog(this) != true) return;
-
-        File.WriteAllText(dialog.FileName, BuildGpoResultsCsv(_lastGpoResults), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-        OutputBox.Text = $"GPOシミュレーション結果CSVを出力しました: {dialog.FileName}";
-        _auditLogger.Log("GpoSimulationCsvExport", dialog.FileName, _lastGpoResults.Count, success: true);
+        ExportCsv(
+            title: "GPOシミュレーション結果CSV出力",
+            defaultFileName: $"ManageAdTool-GPO-{DateTime.Now:yyyyMMdd-HHmmss}.csv",
+            csvContent: BuildGpoResultsCsv(_lastGpoResults),
+            auditAction: "GpoSimulationCsvExport",
+            rowCount: _lastGpoResults.Count,
+            successMessagePrefix: "GPOシミュレーション結果CSVを出力しました");
     }
 
     private static string BuildGpoResultText(IReadOnlyList<GpoSimulationResult> results)
@@ -2426,10 +2406,7 @@ public partial class MainWindow : Window
     }
 
     private void LogCopyDetail_Click(object sender, RoutedEventArgs e)
-    {
-        if (string.IsNullOrWhiteSpace(LogDetailBox.Text)) return;
-        Clipboard.SetText(LogDetailBox.Text);
-    }
+        => CopyToClipboard(LogDetailBox.Text);
 
     private void LogExportCsv_Click(object sender, RoutedEventArgs e)
     {
@@ -2439,34 +2416,26 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dlg = new SaveFileDialog
-        {
-            Filter = "CSVファイル (*.csv)|*.csv",
-            FileName = $"log-export-{DateTime.Now:yyyyMMdd-HHmmss}.csv"
-        };
-        if (dlg.ShowDialog() != true) return;
+        ExportCsv(
+            title: "ログCSV出力",
+            defaultFileName: $"log-export-{DateTime.Now:yyyyMMdd-HHmmss}.csv",
+            csvContent: BuildLogEntriesCsv(_filteredLogEntries),
+            auditAction: "LogCsvExport",
+            rowCount: _filteredLogEntries.Count,
+            successMessagePrefix: "CSVを出力しました");
+    }
 
-        try
+    private static string BuildLogEntriesCsv(IEnumerable<LogEntry> entries)
+    {
+        var lines = new List<string>
         {
-            var sb = new StringBuilder();
-            sb.AppendLine("日時,操作,対象,実行者・編集者,成否,備考,種別");
-            foreach (var r in _filteredLogEntries)
-            {
-                sb.AppendLine(string.Join(",",
-                    CsvEscape(r.TimestampDisplay),
-                    CsvEscape(r.Action),
-                    CsvEscape(r.Target),
-                    CsvEscape(r.ExecutorDisplay),
-                    CsvEscape(r.SuccessDisplay),
-                    CsvEscape(r.DetailSummary),
-                    CsvEscape(r.TargetType)));
-            }
-            File.WriteAllText(dlg.FileName, sb.ToString(), new UTF8Encoding(true));
-            OutputBox.Text = $"CSVを出力しました: {dlg.FileName}";
-        }
-        catch
+            string.Join(",", new[] { "日時", "操作", "対象", "実行者・編集者", "成否", "備考", "種別" }.Select(CsvEscape))
+        };
+        lines.AddRange(entries.Select(entry => string.Join(",", new[]
         {
-            OutputBox.Text = "CSV出力に失敗しました。保存先のアクセス権限またはパスを確認してください。";
-        }
+            entry.TimestampDisplay, entry.Action, entry.Target, entry.ExecutorDisplay,
+            entry.SuccessDisplay, entry.DetailSummary, entry.TargetType
+        }.Select(CsvEscape))));
+        return string.Join(Environment.NewLine, lines) + Environment.NewLine;
     }
 }
