@@ -5,7 +5,10 @@ namespace ManageAdTool.Services;
 
 public class DirectoryServicesAdReadService : IAdService
 {
+    private const int SearchPageSize = 200;
+
     private readonly AppPolicy _policy;
+    private string? _cachedDefaultNamingContext;
 
     public DirectoryServicesAdReadService(AppPolicy policy)
     {
@@ -22,25 +25,7 @@ public class DirectoryServicesAdReadService : IAdService
 
         try
         {
-            var list = new List<AdUser>();
-            foreach (var baseDn in GetSearchBases())
-            {
-                using var root = new DirectoryEntry($"LDAP://{baseDn}");
-                using var ds = new DirectorySearcher(root)
-                {
-                    Filter = BuildUserSearchFilter(criteria),
-                    PageSize = 200,
-                    SizeLimit = _policy.MaxSearchResults
-                };
-                AddSearchUserProperties(ds);
-                foreach (SearchResult r in ds.FindAll())
-                {
-                    var user = DirectoryServicesUserMapper.MapUser(r);
-                    if (IsExcluded(user.SamAccountName)) continue;
-                    list.Add(user);
-                }
-            }
-            return list;
+            return Search<AdUser>(GetSearchBases(), BuildUserSearchFilter(criteria), AddSearchUserProperties, MapUserUnlessExcluded);
         }
         catch (Exception ex)
         {
@@ -57,8 +42,7 @@ public class DirectoryServicesAdReadService : IAdService
                 using var root = new DirectoryEntry($"LDAP://{baseDn}");
                 using var ds = new DirectorySearcher(root)
                 {
-                    Filter = $"(&(objectClass=user)(sAMAccountName={EscapeLdap(samAccountName)}))",
-                    PageSize = 1
+                    Filter = $"(&(objectClass=user)(sAMAccountName={EscapeLdap(samAccountName)}))"
                 };
                 AddDetailUserProperties(ds);
                 var r = ds.FindOne();
@@ -81,7 +65,6 @@ public class DirectoryServicesAdReadService : IAdService
         return user?.Groups ?? Array.Empty<string>();
     }
 
-
     public IReadOnlyList<AdGroup> SearchGroups(string keyword)
     {
         var term = keyword.Trim();
@@ -89,28 +72,18 @@ public class DirectoryServicesAdReadService : IAdService
 
         try
         {
-            var list = new List<AdGroup>();
-            foreach (var baseDn in GetGroupSearchBases())
-            {
-                using var root = new DirectoryEntry($"LDAP://{baseDn}");
-                using var ds = new DirectorySearcher(root)
+            var escaped = EscapeLdap(term);
+            var groups = Search<AdGroup>(
+                GetGroupSearchBases(),
+                $"(&(objectClass=group)(|(cn=*{escaped}*)(name=*{escaped}*)(sAMAccountName=*{escaped}*)))",
+                ds => ds.PropertiesToLoad.AddRange(new[] { "cn", "name", "distinguishedName" }),
+                r => new AdGroup
                 {
-                    Filter = $"(&(objectClass=group)(|(cn=*{EscapeLdap(term)}*)(name=*{EscapeLdap(term)}*)(sAMAccountName=*{EscapeLdap(term)}*)))",
-                    PageSize = 200,
-                    SizeLimit = _policy.MaxSearchResults
-                };
-                ds.PropertiesToLoad.AddRange(new[] { "cn", "name", "distinguishedName" });
-                foreach (SearchResult r in ds.FindAll())
-                {
-                    list.Add(new AdGroup
-                    {
-                        Name = GetProperty(r, "cn", GetProperty(r, "name", string.Empty)),
-                        DistinguishedName = GetProperty(r, "distinguishedName", string.Empty)
-                    });
-                }
-            }
+                    Name = AdProperty.GetString(r, "cn", AdProperty.GetString(r, "name")),
+                    DistinguishedName = AdProperty.GetString(r, "distinguishedName")
+                });
 
-            return list.OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            return groups.OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase).ToList();
         }
         catch (Exception ex)
         {
@@ -125,24 +98,11 @@ public class DirectoryServicesAdReadService : IAdService
             var groupDn = ResolveGroupDistinguishedName(groupName);
             if (string.IsNullOrWhiteSpace(groupDn)) return Array.Empty<AdUser>();
 
-            var members = new List<AdUser>();
-            foreach (var baseDn in GetSearchBases())
-            {
-                using var root = new DirectoryEntry($"LDAP://{baseDn}");
-                using var ds = new DirectorySearcher(root)
-                {
-                    Filter = $"(&(objectClass=user)(!(objectClass=computer))(memberOf={EscapeLdap(groupDn)}))",
-                    PageSize = 200,
-                    SizeLimit = _policy.MaxSearchResults
-                };
-                AddSearchUserProperties(ds);
-                foreach (SearchResult r in ds.FindAll())
-                {
-                    var user = DirectoryServicesUserMapper.MapUser(r);
-                    if (IsExcluded(user.SamAccountName)) continue;
-                    members.Add(user);
-                }
-            }
+            var members = Search<AdUser>(
+                GetSearchBases(),
+                $"(&(objectClass=user)(!(objectClass=computer))(memberOf={EscapeLdap(groupDn)}))",
+                AddSearchUserProperties,
+                MapUserUnlessExcluded);
 
             return members.OrderBy(u => u.SamAccountName, StringComparer.OrdinalIgnoreCase).ToList();
         }
@@ -153,18 +113,7 @@ public class DirectoryServicesAdReadService : IAdService
     }
 
     public ChangeSet BuildChangeSet(AdUser current, string newMail, string newDisplayName, string newSurname, string newGivenName)
-    {
-        var cs = new ChangeSet { TargetSamAccountName = current.SamAccountName, TargetDisplayName = current.DisplayName };
-        if (!string.Equals(current.Mail, newMail, StringComparison.Ordinal))
-            cs.Changes.Add(new(EditableAttributeDefs.Mail.DisplayName, current.Mail, newMail) { LdapAttribute = EditableAttributeDefs.Mail.LdapAttribute });
-        if (!string.Equals(current.DisplayName, newDisplayName, StringComparison.Ordinal))
-            cs.Changes.Add(new(EditableAttributeDefs.DisplayName.DisplayName, current.DisplayName, newDisplayName) { LdapAttribute = EditableAttributeDefs.DisplayName.LdapAttribute });
-        if (!string.Equals(current.Surname, newSurname, StringComparison.Ordinal))
-            cs.Changes.Add(new(EditableAttributeDefs.Surname.DisplayName, current.Surname, newSurname) { LdapAttribute = EditableAttributeDefs.Surname.LdapAttribute });
-        if (!string.Equals(current.GivenName, newGivenName, StringComparison.Ordinal))
-            cs.Changes.Add(new(EditableAttributeDefs.GivenName.DisplayName, current.GivenName, newGivenName) { LdapAttribute = EditableAttributeDefs.GivenName.LdapAttribute });
-        return cs;
-    }
+        => AdChangeSetFactory.ForUser(current, newMail, newDisplayName, newSurname, newGivenName);
 
     public IReadOnlyList<AdComputer> SearchComputers(AdComputerSearchCriteria criteria)
     {
@@ -173,25 +122,7 @@ public class DirectoryServicesAdReadService : IAdService
 
         try
         {
-            var list = new List<AdComputer>();
-            foreach (var baseDn in GetComputerSearchBases())
-            {
-                using var root = new DirectoryEntry($"LDAP://{baseDn}");
-                using var ds = new DirectorySearcher(root)
-                {
-                    Filter = BuildComputerSearchFilter(criteria),
-                    PageSize = 200,
-                    SizeLimit = _policy.MaxSearchResults
-                };
-                AddSearchComputerProperties(ds);
-                foreach (SearchResult r in ds.FindAll())
-                {
-                    var computer = DirectoryServicesComputerMapper.MapComputer(r);
-                    if (IsComputerExcluded(computer.Name)) continue;
-                    list.Add(computer);
-                }
-            }
-            return list;
+            return Search<AdComputer>(GetComputerSearchBases(), BuildComputerSearchFilter(criteria), AddSearchComputerProperties, MapComputerUnlessExcluded);
         }
         catch (Exception ex)
         {
@@ -205,26 +136,13 @@ public class DirectoryServicesAdReadService : IAdService
 
         try
         {
-            var list = new List<AdUser>();
-            foreach (var baseDn in GetSearchBases())
-            {
-                using var root = new DirectoryEntry($"LDAP://{baseDn}");
-                using var ds = new DirectorySearcher(root)
-                {
-                    Filter = $"(&(objectClass=user)(!(objectClass=computer))(|(!(lastLogonTimestamp=*))(lastLogonTimestamp<={cutoffFileTime})))",
-                    PageSize = 200,
-                    SizeLimit = _policy.MaxSearchResults
-                };
-                AddSearchUserProperties(ds);
-                foreach (SearchResult r in ds.FindAll())
-                {
-                    var user = DirectoryServicesUserMapper.MapUser(r);
-                    if (IsExcluded(user.SamAccountName)) continue;
-                    list.Add(user);
-                }
-            }
+            var users = Search<AdUser>(
+                GetSearchBases(),
+                $"(&(objectClass=user)(!(objectClass=computer))(|(!(lastLogonTimestamp=*))(lastLogonTimestamp<={cutoffFileTime})))",
+                AddSearchUserProperties,
+                MapUserUnlessExcluded);
 
-            return list
+            return users
                 .OrderBy(u => u.LastLogonAt ?? DateTimeOffset.MinValue)
                 .ThenBy(u => u.SamAccountName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -241,26 +159,13 @@ public class DirectoryServicesAdReadService : IAdService
 
         try
         {
-            var list = new List<AdComputer>();
-            foreach (var baseDn in GetComputerSearchBases())
-            {
-                using var root = new DirectoryEntry($"LDAP://{baseDn}");
-                using var ds = new DirectorySearcher(root)
-                {
-                    Filter = $"(&(objectClass=computer)(|(!(lastLogonTimestamp=*))(lastLogonTimestamp<={cutoffFileTime})))",
-                    PageSize = 200,
-                    SizeLimit = _policy.MaxSearchResults
-                };
-                AddSearchComputerProperties(ds);
-                foreach (SearchResult r in ds.FindAll())
-                {
-                    var computer = DirectoryServicesComputerMapper.MapComputer(r);
-                    if (IsComputerExcluded(computer.Name)) continue;
-                    list.Add(computer);
-                }
-            }
+            var computers = Search<AdComputer>(
+                GetComputerSearchBases(),
+                $"(&(objectClass=computer)(|(!(lastLogonTimestamp=*))(lastLogonTimestamp<={cutoffFileTime})))",
+                AddSearchComputerProperties,
+                MapComputerUnlessExcluded);
 
-            return list
+            return computers
                 .OrderBy(c => c.LastLogonAt ?? DateTimeOffset.MinValue)
                 .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -280,8 +185,7 @@ public class DirectoryServicesAdReadService : IAdService
                 using var root = new DirectoryEntry($"LDAP://{baseDn}");
                 using var ds = new DirectorySearcher(root)
                 {
-                    Filter = $"(&(objectClass=computer)(name={EscapeLdap(name)}))",
-                    PageSize = 1
+                    Filter = $"(&(objectClass=computer)(name={EscapeLdap(name)}))"
                 };
                 AddDetailComputerProperties(ds);
                 var r = ds.FindOne();
@@ -308,7 +212,7 @@ public class DirectoryServicesAdReadService : IAdService
     {
         try
         {
-            var groupDn = groupNameOrDn.Contains('=', StringComparison.Ordinal) && groupNameOrDn.Contains(',', StringComparison.Ordinal)
+            var groupDn = LooksLikeDistinguishedName(groupNameOrDn)
                 ? groupNameOrDn
                 : ResolveGroupDistinguishedName(groupNameOrDn);
             if (string.IsNullOrWhiteSpace(groupDn)) return null;
@@ -324,14 +228,13 @@ public class DirectoryServicesAdReadService : IAdService
                 ds.PropertiesToLoad.AddRange(new[] { "cn", "description", "memberOf", "primaryGroupToken" });
                 var r = ds.FindOne();
                 if (r is null) return null;
-                groupName = GetProperty(r, "cn", groupNameOrDn);
-                groupDescription = GetProperty(r, "description", string.Empty);
-                primaryGroupToken = GetNullableInt(r, "primaryGroupToken");
-                memberOfNames = r.Properties.Contains("memberOf")
-                    ? r.Properties["memberOf"].Cast<string>()
-                        .Select(dn => dn.Split(',')[0].Replace("CN=", string.Empty, StringComparison.OrdinalIgnoreCase))
-                        .OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList()
-                    : Array.Empty<string>();
+                groupName = AdProperty.GetString(r, "cn", groupNameOrDn);
+                groupDescription = AdProperty.GetString(r, "description");
+                primaryGroupToken = AdProperty.GetInt(r, "primaryGroupToken");
+                memberOfNames = AdProperty.GetStrings(r, "memberOf")
+                    .Select(AdProperty.ExtractCn)
+                    .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
             }
 
             var userMembers = new List<AdUser>();
@@ -351,36 +254,26 @@ public class DirectoryServicesAdReadService : IAdService
             // 直接メンバーを優先し、0件の場合のみ backlink(memberOf) 検索を試す。
             if (directMemberDns.Count == 0)
             {
-                var defaultBase = GetDefaultNamingContext();
-                using var root = new DirectoryEntry($"LDAP://{defaultBase}");
+                var escapedGroupDn = EscapeLdap(groupDn);
+                var defaultBase = new[] { GetDefaultNamingContext() };
 
-                using var uds = new DirectorySearcher(root)
-                {
-                    Filter = $"(&(objectClass=user)(!(objectClass=computer))(memberOf={EscapeLdap(groupDn)}))",
-                    PageSize = 200,
-                    SizeLimit = _policy.MaxSearchResults
-                };
-                AddSearchUserProperties(uds);
-                foreach (SearchResult r in uds.FindAll())
-                    userMembers.Add(DirectoryServicesUserMapper.MapUser(r));
+                userMembers.AddRange(Search<AdUser>(
+                    defaultBase,
+                    $"(&(objectClass=user)(!(objectClass=computer))(memberOf={escapedGroupDn}))",
+                    AddSearchUserProperties,
+                    DirectoryServicesUserMapper.MapUser));
 
-                using var cds = new DirectorySearcher(root)
-                {
-                    Filter = $"(&(objectClass=computer)(memberOf={EscapeLdap(groupDn)}))",
-                    PageSize = 200
-                };
-                cds.PropertiesToLoad.AddRange(new[] { "name" });
-                foreach (SearchResult r in cds.FindAll())
-                    computerNames.Add(GetProperty(r, "name", string.Empty));
+                computerNames.AddRange(Search<string>(
+                    defaultBase,
+                    $"(&(objectClass=computer)(memberOf={escapedGroupDn}))",
+                    ds => ds.PropertiesToLoad.Add("name"),
+                    r => AdProperty.GetString(r, "name")));
 
-                using var gds = new DirectorySearcher(root)
-                {
-                    Filter = $"(&(objectClass=group)(memberOf={EscapeLdap(groupDn)}))",
-                    PageSize = 200
-                };
-                gds.PropertiesToLoad.AddRange(new[] { "cn" });
-                foreach (SearchResult r in gds.FindAll())
-                    groupNames.Add(GetProperty(r, "cn", string.Empty));
+                groupNames.AddRange(Search<string>(
+                    defaultBase,
+                    $"(&(objectClass=group)(memberOf={escapedGroupDn}))",
+                    ds => ds.PropertiesToLoad.Add("cn"),
+                    r => AdProperty.GetString(r, "cn")));
             }
 
             if (primaryGroupToken.HasValue)
@@ -413,12 +306,10 @@ public class DirectoryServicesAdReadService : IAdService
     {
         try
         {
-            var defaultBase = GetDefaultNamingContext();
-            using var root = new DirectoryEntry($"LDAP://{defaultBase}");
+            using var root = new DirectoryEntry($"LDAP://{GetDefaultNamingContext()}");
             using var ds = new DirectorySearcher(root)
             {
-                Filter = $"(&(objectClass=user)(!(objectClass=computer))(sAMAccountName={EscapeLdap(samAccountName)}))",
-                PageSize = 1
+                Filter = $"(&(objectClass=user)(!(objectClass=computer))(sAMAccountName={EscapeLdap(samAccountName)}))"
             };
             AddSearchUserProperties(ds);
             var r = ds.FindOne();
@@ -431,12 +322,7 @@ public class DirectoryServicesAdReadService : IAdService
     }
 
     public ChangeSet BuildComputerChangeSet(AdComputer current, string newDescription)
-    {
-        var cs = new ChangeSet { TargetSamAccountName = current.Name, TargetDisplayName = current.DnsHostName };
-        if (!string.Equals(current.Description, newDescription, StringComparison.Ordinal))
-            cs.Changes.Add(new("説明 (description)", current.Description, newDescription) { LdapAttribute = "description" });
-        return cs;
-    }
+        => AdChangeSetFactory.ForComputerDescription(current, newDescription);
 
     public IReadOnlyList<GpoSimulationResult> SimulateGpo(string? userSam, string? computerName)
     {
@@ -450,9 +336,7 @@ public class DirectoryServicesAdReadService : IAdService
                 var user = FindUserForGroupAdd(userSam);
                 if (user is null || string.IsNullOrWhiteSpace(user.DistinguishedName))
                     throw new InvalidOperationException($"ユーザー「{userSam}」がADに見つかりません。sAMAccountName を確認してください。");
-                foreach (var ou in ExtractOuChain(user.DistinguishedName, defaultBase))
-                    if (!containerChain.Any(c => string.Equals(c, ou, StringComparison.OrdinalIgnoreCase)))
-                        containerChain.Add(ou);
+                AddContainers(containerChain, ExtractOuChain(user.DistinguishedName, defaultBase));
             }
 
             if (!string.IsNullOrWhiteSpace(computerName))
@@ -460,9 +344,7 @@ public class DirectoryServicesAdReadService : IAdService
                 var computerDn = FindObjectDnForSimulation(computerName, isComputer: true, defaultBase);
                 if (string.IsNullOrWhiteSpace(computerDn))
                     throw new InvalidOperationException($"コンピュータ「{computerName}」がADに見つかりません。コンピュータ名を確認してください。");
-                foreach (var ou in ExtractOuChain(computerDn, defaultBase))
-                    if (!containerChain.Any(c => string.Equals(c, ou, StringComparison.OrdinalIgnoreCase)))
-                        containerChain.Add(ou);
+                AddContainers(containerChain, ExtractOuChain(computerDn, defaultBase));
             }
 
             if (containerChain.Count == 0) return Array.Empty<GpoSimulationResult>();
@@ -509,6 +391,67 @@ public class DirectoryServicesAdReadService : IAdService
         }
     }
 
+    /// <summary>
+    /// 検索ベース（許可OU）を順に検索する共通処理。
+    /// MaxSearchResults は「全ベース合計」の上限として扱い、SearchResultCollection は必ず解放する。
+    /// map が null を返した結果は対象外として読み飛ばす。
+    /// </summary>
+    private List<T> Search<T>(IEnumerable<string> baseDns, string filter,
+        Action<DirectorySearcher> addProperties, Func<SearchResult, T?> map) where T : class
+    {
+        var results = new List<T>();
+        // MaxSearchResults が未設定・不正値の場合は上限なしとして扱う（設定は AppPolicyProvider で 1 以上に補正される）。
+        var maxResults = _policy.MaxSearchResults > 0 ? _policy.MaxSearchResults : int.MaxValue;
+
+        foreach (var baseDn in baseDns)
+        {
+            var remaining = maxResults - results.Count;
+            if (remaining <= 0) break;
+
+            using var root = new DirectoryEntry($"LDAP://{baseDn}");
+            using var ds = new DirectorySearcher(root)
+            {
+                Filter = filter,
+                PageSize = SearchPageSize,
+                SizeLimit = remaining
+            };
+            addProperties(ds);
+
+            // SearchResultCollection は明示的に解放しないとネイティブハンドルが残る。
+            using var found = ds.FindAll();
+            foreach (SearchResult r in found)
+            {
+                var item = map(r);
+                if (item is null) continue;
+                results.Add(item);
+                if (results.Count >= maxResults) break;
+            }
+        }
+
+        return results;
+    }
+
+    private AdUser? MapUserUnlessExcluded(SearchResult r)
+    {
+        var user = DirectoryServicesUserMapper.MapUser(r);
+        return IsExcluded(user.SamAccountName) ? null : user;
+    }
+
+    private AdComputer? MapComputerUnlessExcluded(SearchResult r)
+    {
+        var computer = DirectoryServicesComputerMapper.MapComputer(r);
+        return IsComputerExcluded(computer.Name) ? null : computer;
+    }
+
+    private static void AddContainers(List<string> containerChain, IEnumerable<string> containers)
+    {
+        foreach (var container in containers)
+        {
+            if (!containerChain.Any(c => string.Equals(c, container, StringComparison.OrdinalIgnoreCase)))
+                containerChain.Add(container);
+        }
+    }
+
     private string FindObjectDnForSimulation(string name, bool isComputer, string defaultBase)
     {
         try
@@ -517,10 +460,10 @@ public class DirectoryServicesAdReadService : IAdService
                 ? $"(&(objectClass=computer)(name={EscapeLdap(name)}))"
                 : $"(&(objectClass=user)(!(objectClass=computer))(sAMAccountName={EscapeLdap(name)}))";
             using var root = new DirectoryEntry($"LDAP://{defaultBase}");
-            using var ds = new DirectorySearcher(root) { Filter = filter, PageSize = 1 };
+            using var ds = new DirectorySearcher(root) { Filter = filter };
             ds.PropertiesToLoad.Add("distinguishedName");
             var r = ds.FindOne();
-            return r is null ? string.Empty : GetProperty(r, "distinguishedName", string.Empty);
+            return r is null ? string.Empty : AdProperty.GetString(r, "distinguishedName");
         }
         catch { return string.Empty; }
     }
@@ -554,10 +497,9 @@ public class DirectoryServicesAdReadService : IAdService
             using var ds = new DirectorySearcher(root) { Filter = "(objectClass=*)", SearchScope = SearchScope.Base };
             ds.PropertiesToLoad.Add("gpLink");
             var r = ds.FindOne();
-            if (r is null || !r.Properties.Contains("gpLink") || r.Properties["gpLink"].Count == 0)
-                return new List<(string, int)>();
-            var gpLink = r.Properties["gpLink"][0]?.ToString() ?? string.Empty;
-            return ParseGpLink(gpLink);
+            if (r is null) return new List<(string, int)>();
+            var gpLink = AdProperty.GetString(r, "gpLink");
+            return string.IsNullOrEmpty(gpLink) ? new List<(string, int)>() : ParseGpLink(gpLink);
         }
         catch { return new List<(string, int)>(); }
     }
@@ -588,11 +530,9 @@ public class DirectoryServicesAdReadService : IAdService
             ds.PropertiesToLoad.AddRange(new[] { "cn", "displayName", "flags" });
             var r = ds.FindOne();
             if (r is null) return null;
-            var cn = GetProperty(r, "cn", string.Empty);
-            var displayName = GetProperty(r, "displayName", cn);
-            var flagsRaw = r.Properties.Contains("flags") && r.Properties["flags"].Count > 0 ? r.Properties["flags"][0] : null;
-            var gpoFlags = flagsRaw is int f ? f : (flagsRaw is not null ? Convert.ToInt32(flagsRaw) : 0);
-            return new GpoInfo(displayName, cn, gpoFlags);
+            var cn = AdProperty.GetString(r, "cn");
+            var displayName = AdProperty.GetString(r, "displayName", cn);
+            return new GpoInfo(displayName, cn, AdProperty.GetInt(r, "flags") ?? 0);
         }
         catch { return null; }
     }
@@ -616,32 +556,11 @@ public class DirectoryServicesAdReadService : IAdService
     }
 
     private IReadOnlyList<AdUser> SearchUsersByPrimaryGroupId(int primaryGroupId)
-    {
-        var list = new List<AdUser>();
-        var defaultBase = GetDefaultNamingContext();
-        using var root = new DirectoryEntry($"LDAP://{defaultBase}");
-        using var ds = new DirectorySearcher(root)
-        {
-            Filter = $"(&(objectClass=user)(!(objectClass=computer))(primaryGroupID={primaryGroupId}))",
-            PageSize = 200,
-            SizeLimit = _policy.MaxSearchResults
-        };
-        AddSearchUserProperties(ds);
-        foreach (SearchResult r in ds.FindAll())
-        {
-            var user = DirectoryServicesUserMapper.MapUser(r);
-            if (!IsExcluded(user.SamAccountName)) list.Add(user);
-        }
-        return list;
-    }
-
-    private static int? GetNullableInt(SearchResult r, string prop)
-    {
-        if (!r.Properties.Contains(prop) || r.Properties[prop].Count == 0) return null;
-        var value = r.Properties[prop][0];
-        if (value is int i) return i;
-        return int.TryParse(value?.ToString(), out var parsed) ? parsed : null;
-    }
+        => Search<AdUser>(
+            new[] { GetDefaultNamingContext() },
+            $"(&(objectClass=user)(!(objectClass=computer))(primaryGroupID={primaryGroupId}))",
+            AddSearchUserProperties,
+            MapUserUnlessExcluded);
 
     private static IReadOnlyList<string> ReadGroupMemberDns(string groupDn)
     {
@@ -655,12 +574,10 @@ public class DirectoryServicesAdReadService : IAdService
             using var ds = new DirectorySearcher(root)
             {
                 Filter = "(objectClass=group)",
-                SearchScope = SearchScope.Base,
-                PageSize = 1
+                SearchScope = SearchScope.Base
             };
 
-            var requested = $"member;range={start}-{start + pageSize - 1}";
-            ds.PropertiesToLoad.Add(requested);
+            ds.PropertiesToLoad.Add($"member;range={start}-{start + pageSize - 1}");
             var result = ds.FindOne();
             if (result is null) break;
 
@@ -670,14 +587,11 @@ public class DirectoryServicesAdReadService : IAdService
 
             if (rangePropertyName is null)
             {
-                if (result.Properties.Contains("member"))
-                {
-                    members.AddRange(result.Properties["member"].Cast<object>().Select(x => x?.ToString() ?? string.Empty));
-                }
+                members.AddRange(AdProperty.GetStrings(result, "member"));
                 break;
             }
 
-            members.AddRange(result.Properties[rangePropertyName].Cast<object>().Select(x => x?.ToString() ?? string.Empty));
+            members.AddRange(AdProperty.GetStrings(result, rangePropertyName));
             if (rangePropertyName.EndsWith("-*", StringComparison.Ordinal)) break;
             start += pageSize;
         }
@@ -701,37 +615,32 @@ public class DirectoryServicesAdReadService : IAdService
         var r = ds.FindOne();
         if (r is null) return (null, string.Empty, string.Empty);
 
-        var classes = r.Properties.Contains("objectClass")
-            ? r.Properties["objectClass"].Cast<object>().Select(x => x.ToString() ?? string.Empty).ToHashSet(StringComparer.OrdinalIgnoreCase)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var classes = AdProperty.GetStrings(r, "objectClass").ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         if (classes.Contains("user") && !classes.Contains("computer")) return (DirectoryServicesUserMapper.MapUser(r), string.Empty, string.Empty);
-        if (classes.Contains("computer")) return (null, GetProperty(r, "name", GetProperty(r, "cn", memberDn)), string.Empty);
-        if (classes.Contains("group")) return (null, string.Empty, GetProperty(r, "cn", GetProperty(r, "name", memberDn)));
+        if (classes.Contains("computer")) return (null, AdProperty.GetString(r, "name", AdProperty.GetString(r, "cn", memberDn)), string.Empty);
+        if (classes.Contains("group")) return (null, string.Empty, AdProperty.GetString(r, "cn", AdProperty.GetString(r, "name", memberDn)));
 
         return (null, string.Empty, string.Empty);
     }
 
     private string ResolveGroupDistinguishedName(string groupName)
     {
-        if (groupName.Contains("=", StringComparison.Ordinal) && groupName.Contains(",", StringComparison.Ordinal)) return groupName;
+        if (LooksLikeDistinguishedName(groupName)) return groupName;
 
-        foreach (var group in SearchGroups(groupName))
-        {
-            if (string.Equals(group.Name, groupName, StringComparison.OrdinalIgnoreCase)) return group.DistinguishedName;
-        }
-
-        return SearchGroups(groupName).FirstOrDefault()?.DistinguishedName ?? string.Empty;
+        var candidates = SearchGroups(groupName);
+        var exactMatch = candidates.FirstOrDefault(g => string.Equals(g.Name, groupName, StringComparison.OrdinalIgnoreCase));
+        return (exactMatch ?? candidates.FirstOrDefault())?.DistinguishedName ?? string.Empty;
     }
+
+    private static bool LooksLikeDistinguishedName(string value)
+        => value.Contains('=', StringComparison.Ordinal) && value.Contains(',', StringComparison.Ordinal);
 
     private static void AddSearchUserProperties(DirectorySearcher ds)
         => ds.PropertiesToLoad.AddRange(new[] { "samAccountName", "displayName", "name", "sn", "givenName", "mail", "department", "title", "distinguishedName", "lastLogonTimestamp", "accountExpires", "userAccountControl" });
 
     private static void AddDetailUserProperties(DirectorySearcher ds)
         => ds.PropertiesToLoad.AddRange(new[] { "samAccountName", "displayName", "name", "sn", "givenName", "mail", "department", "title", "distinguishedName", "memberOf", "lastLogonTimestamp", "accountExpires", "userAccountControl" });
-
-    private static string GetProperty(SearchResult r, string name, string fallback)
-        => r.Properties.Contains(name) && r.Properties[name].Count > 0 ? r.Properties[name][0]?.ToString() ?? fallback : fallback;
 
     private string BuildComputerSearchFilter(AdComputerSearchCriteria criteria)
     {
@@ -755,25 +664,30 @@ public class DirectoryServicesAdReadService : IAdService
     private static void AddDetailComputerProperties(DirectorySearcher ds)
         => ds.PropertiesToLoad.AddRange(new[] { "name", "sAMAccountName", "dNSHostName", "operatingSystem", "description", "distinguishedName", "userAccountControl", "lastLogonTimestamp", "whenCreated", "whenChanged", "memberOf" });
 
+    private IEnumerable<string> GetSearchBases()
+        => _policy.AllowedTargetOuDns.Count > 0 ? _policy.AllowedTargetOuDns : new[] { GetDefaultNamingContext() };
+
     private IEnumerable<string> GetComputerSearchBases()
         => _policy.EffectiveComputerOuDns.Count > 0 ? _policy.EffectiveComputerOuDns : new[] { GetDefaultNamingContext() };
-
-    private bool IsComputerExcluded(string name)
-        => _policy.ExcludedComputerNames.Any(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
-
-    private IEnumerable<string> GetSearchBases() => _policy.AllowedTargetOuDns.Count > 0 ? _policy.AllowedTargetOuDns : new[] { GetDefaultNamingContext() };
 
     private IEnumerable<string> GetGroupSearchBases()
         => new[] { GetDefaultNamingContext() };
 
-    private bool IsExcluded(string sam) => _policy.ExcludedSamAccountNames.Any(x => string.Equals(x, sam, StringComparison.OrdinalIgnoreCase));
+    private bool IsExcluded(string sam)
+        => _policy.ExcludedSamAccountNames.Any(x => string.Equals(x, sam, StringComparison.OrdinalIgnoreCase));
 
-    private static string GetDefaultNamingContext()
+    private bool IsComputerExcluded(string name)
+        => _policy.ExcludedComputerNames.Any(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>RootDSE への問い合わせは1回だけ行い、以降は結果を再利用する。</summary>
+    private string GetDefaultNamingContext()
     {
+        if (!string.IsNullOrWhiteSpace(_cachedDefaultNamingContext)) return _cachedDefaultNamingContext;
+
         using var rootDse = new DirectoryEntry("LDAP://RootDSE");
         var value = rootDse.Properties["defaultNamingContext"]?.Value?.ToString();
         if (string.IsNullOrWhiteSpace(value)) throw new InvalidOperationException("defaultNamingContext を取得できませんでした。");
-        return value;
+        return _cachedDefaultNamingContext = value;
     }
 
     private static string EscapeLdap(string value) => value.Replace("\\", "\\5c").Replace("*", "\\2a").Replace("(", "\\28").Replace(")", "\\29").Replace("\0", "\\00");

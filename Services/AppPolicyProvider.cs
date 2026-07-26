@@ -23,7 +23,7 @@ public static class AppPolicyProvider
             RetiredUsersOuDn                = ReadString(node, "RetiredUsersOuDn",                d.RetiredUsersOuDn),
             EditorAuthMode                  = ReadString(node, "EditorAuthMode",                  d.EditorAuthMode),
             AdminGroupDn                    = ReadString(node, "AdminGroupDn",                    d.AdminGroupDn),
-            AllowNestedAdminGroupMembership = ReadBool  (node, "AllowNestedAdminGroupMembership", false),
+            AllowNestedAdminGroupMembership = ReadBool  (node, "AllowNestedAdminGroupMembership", d.AllowNestedAdminGroupMembership),
             EditSessionMinutes              = ReadInt   (node, "EditSessionMinutes",              d.EditSessionMinutes,  minValue: 1),
             MaxSearchResults               = ReadInt   (node, "MaxSearchResults",               d.MaxSearchResults,   minValue: 1),
             MaxLogDisplayRows              = ReadInt   (node, "MaxLogDisplayRows",              d.MaxLogDisplayRows,  minValue: 1),

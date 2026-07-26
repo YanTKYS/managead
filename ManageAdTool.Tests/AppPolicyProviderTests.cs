@@ -94,6 +94,29 @@ public class AppPolicyProviderTests
         Assert.Equal(defaults.EditSessionMinutes, invalidType.EditSessionMinutes);
     }
 
+    [Fact]
+    public void Load_UsesDefaultsForMissingKeys()
+    {
+        var path = WritePolicyJson("""
+        {
+          "AppPolicy": {
+            "LogPath": "C:\\logs\\audit.jsonl"
+          }
+        }
+        """);
+
+        var defaults = new AppPolicy();
+        var policy = AppPolicyProvider.Load(path);
+
+        Assert.Equal(defaults.ServiceMode, policy.ServiceMode);
+        Assert.Equal(defaults.EditorAuthMode, policy.EditorAuthMode);
+        Assert.Equal(defaults.AllowNestedAdminGroupMembership, policy.AllowNestedAdminGroupMembership);
+        Assert.Equal(defaults.EnableOperationSupport, policy.EnableOperationSupport);
+        Assert.Equal(defaults.MaxSearchResults, policy.MaxSearchResults);
+        Assert.Equal(defaults.EditableAttributes, policy.EditableAttributes);
+        Assert.Empty(policy.AllowedTargetOuDns);
+    }
+
     private static string WritePolicyJson(string json)
     {
         var path = Path.Combine(Path.GetTempPath(), $"managead-policy-{Guid.NewGuid():N}.json");

@@ -21,3 +21,13 @@ public static class EditableAttributeDefs
     // ユーザー名 (sAMAccountName / userPrincipalName / cn): 高リスクのため別途設計
     // 有効期限 (accountExpires): 専用UI・強い確認が必要のため別途設計
 }
+
+/// <summary>
+/// コンピュータの更新可能属性の中央定義。
+/// </summary>
+public static class EditableComputerAttributeDefs
+{
+    public static readonly AttributeDef Description = new("説明 (description)", "description");
+
+    public static readonly IReadOnlyList<AttributeDef> All = new[] { Description };
+}

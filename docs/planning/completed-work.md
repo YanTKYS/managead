@@ -315,3 +315,41 @@
 - **deploy.md 更新**: GitHub Releases からの ZIP 取得、閉域端末への持ち込み、展開、appsettings 編集、InMemory 起動確認、DirectoryReadOnly 参照確認、検証用 OU からの編集開始、ログ権限確認を整理。
 - **admin-manual.md 配布手順補強**: 配布 ZIP 推奨構成、配布後の環境別 `appsettings.json` 編集、config-samples のコピー運用、編集機能利用時の `EditorAuthMode: "DomainAdmins"` 原則を追記。
 - v0.9.5 では AD 操作ロジック、UI 機能、新しい AD 更新機能、build.yml トリガーは変更していない。
+
+---
+
+## v1.0.2（未リリース・ソースコード見直し）
+
+機能追加は行わず、既存バグの修正と重複コードの整理のみを行った。AD 更新の対象範囲（ユーザー: mail / displayName / sn / givenName、コンピュータ: description、グループ: メンバー追加・削除）は変更していない。
+
+### バグ修正
+
+- **`SearchResultCollection` の解放漏れ**: `DirectoryServicesAdReadService` の各検索が `DirectorySearcher.FindAll()` の戻り値を破棄していなかったため、検索を繰り返すとネイティブハンドルが残っていた。共通検索処理 `Search<T>` に集約し `using` で確実に解放するようにした。
+- **`MaxSearchResults` が検索ベースごとの上限になっていた**: 許可 OU を複数設定した場合、上限が OU ごとに適用され合計件数が上限を超え、「上限に達しました」表示も実態と合っていなかった。全ベース合計の上限として扱うようにした。
+- **CSV 出力の失敗でアプリが落ちる**: ユーザー検索・コンピュータ検索・未ログイン確認・GPOシミュレーションの CSV 出力が `File.WriteAllText` を例外処理なしで呼んでいたため、書き込み権限がない保存先を選ぶと未処理例外になっていた。ログ確認タブと同じく失敗時はメッセージと参照ログに記録するよう共通化した。
+- **クリップボードコピーの失敗でアプリが落ちる**: 他プロセスがクリップボードをロックしている場合の `Clipboard.SetText` 例外を処理していなかった。共通処理でメッセージ表示に留めるようにした。
+- **未ログイン確認 CSV の対象取り違え**: 検索後に対象コンボボックスを切り替えると、検索していない側を出力対象と判定して「結果がありません」となっていた。最後に検索した対象を保持して出力するようにした。
+- **グループメンバー追加時の検索エラーが記録されない**: `_ = FormatErrorForLog(ex);` で結果を捨てていたため参照ログに残らなかった。参照ログへ記録するようにした。
+- **`whenCreated` / `whenChanged` が文字列で返る環境で例外**: `DateTimeStyles.AssumeUniversal` のみの解析結果（Kind=Local）を `new DateTimeOffset(dt, TimeSpan.Zero)` に渡していたため、UTC 以外のタイムゾーンの端末で `ArgumentException` になり得た。UTC へ正規化してから変換するようにした。
+- **`MaxLogDisplayRows` 過大設定時のメモリ確保**: `LogReader.ReadLog` が読み込み前に `maxRows` 件分の配列を確保していたため、設定ミスで大きな値を指定するとログ読み込み前に大量メモリを確保していた。実際の行数分だけ保持する方式に変更した。
+- **監査ログのバージョンが固定値**: `WriteAuditLogger` の `AppVersion` と戻し用メモの版数が固定文字列（1.0.0 / v0.4.2 / v0.5.0）で、リリース版数と一致しなかった。`AppInfo.Version` としてアセンブリバージョン（release-build の `-p:Version`）から取得するようにした（v0.9.3 以来の TODO を解消）。
+- **ログイン不可時の案内が不正確**: DirectoryReadOnly で `EditorAuthMode` / `AdminGroupDn` が未設定の場合も「InMemory モードでは認証は使用できません」と表示していた。設定不足とモード不一致を切り分けて案内するようにした。
+- **`AppPolicyProvider`**: `AllowNestedAdminGroupMembership` のフォールバックがリテラル `false` を参照していたため、既定値の変更が反映されない状態だった（既定値参照に統一）。
+
+### リファクタリング
+
+- **更新フロー共通化**: ユーザー・コンピュータ・グループの各限定更新で重複していた再認証処理（ダイアログ → 認証 → Domain Admins 判定 → セッションユーザー一致確認）を `TryReAuthenticateForWrite()` に集約し、監査ログ書き込み不可時の確認も `ConfirmProceedWithoutAuditLog()` に共通化した。
+- **CSV 出力共通化**: 保存ダイアログ・UTF-8 BOM 書き出し・失敗処理・参照ログ記録を `ExportCsv(...)` に集約した（5 か所）。
+- **AD 属性読み取り共通化**: ユーザー／コンピュータのマッパーで重複していた `SearchResult` からの属性取得・FILETIME 変換・`IADsLargeInteger` 変換・CN 抽出を `AdProperty` に集約した。
+- **差分生成共通化**: `InMemoryAdService` と `DirectoryServicesAdReadService` に同一実装で重複していた差分生成を `AdChangeSetFactory` に集約し、コンピュータの description 属性定義を `EditableComputerAttributeDefs` として中央定義に追加した。
+- **参照ログ書き込み共通化**: `ReferenceAuditLogger` の 3 メソッドで重複していたディレクトリ作成・追記・例外処理を `Append(object)` に集約した。
+- **不要な間接層の削除**: `_ad.BuildChangeSet` を素通しするだけの `UserAttributeCompareUseCase` を削除した。
+- **選択オブジェクトのローカル退避**: 更新処理中に選択が変わった場合でも同一対象を扱うよう、`_selected` / `_selectedComputer` / `_selectedGroup` をローカル変数へ退避するようにした（null 検査後のフィールド参照も解消）。
+- **RootDSE 問い合わせのキャッシュ**: `defaultNamingContext` を検索ごとに取得していたため、初回のみ取得して再利用するようにした。
+- **`ResolveGroupDistinguishedName`**: 同一条件のグループ検索を 2 回実行していたため 1 回に整理した。
+- **セッションタイマーの停止**: ウィンドウクローズ時に `DispatcherTimer` を停止・購読解除するようにした。
+
+### 補足
+
+- `GetGroupDetail` の backlink フォールバック（`member` 属性が読めない環境）で、コンピュータ・ネストグループのメンバー取得にも `MaxSearchResults` の上限が適用されるようになった（ユーザーは従来から上限適用）。
+- 自動テストは AD 接続を伴わない単体テストのみで、実 AD 動作は引き続き `docs/operation/validation-*.md` に従って確認する。

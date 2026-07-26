@@ -48,6 +48,21 @@ public class LogReaderTests
             entry => Assert.Equal("four", entry.Action));
     }
 
+    [Fact]
+    public void ReadLog_ReturnsAllLinesInFileOrderWhenMaxRowsExceedsLineCount()
+    {
+        var path = WriteLogLines(
+            "{\"action\":\"one\"}",
+            "",
+            "{\"action\":\"two\"}");
+
+        var entries = LogReader.ReadLog(path, maxRows: 1000);
+
+        Assert.Collection(entries,
+            entry => Assert.Equal("one", entry.Action),
+            entry => Assert.Equal("two", entry.Action));
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(-1)]

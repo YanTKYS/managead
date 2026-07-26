@@ -22,72 +22,49 @@ public class ReferenceAuditLogger
     }
 
     public void Log(string action, string target, int resultCount, bool success, string message = "")
-    {
-        try
+        => Append(new
         {
-            var directory = Path.GetDirectoryName(_path);
-            if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
-
-            var entry = new
-            {
-                timestamp = DateTimeOffset.Now,
-                action,
-                executor = _executor,
-                machineName = _machineName,
-                target,
-                resultCount,
-                success,
-                message
-            };
-            File.AppendAllText(_path, JsonSerializer.Serialize(entry, _jsonOptions) + Environment.NewLine);
-        }
-        catch
-        {
-            // 参照ログの書き込み失敗で参照操作を妨げない。
-        }
-    }
+            timestamp = DateTimeOffset.Now,
+            action,
+            executor = _executor,
+            machineName = _machineName,
+            target,
+            resultCount,
+            success,
+            message
+        });
 
     public void LogGpoSimulation(string executor, string targetUser, string targetComputer, string simulationType, int resultCount)
-    {
-        try
+        => Append(new
         {
-            var directory = Path.GetDirectoryName(_path);
-            if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
-            var entry = new
-            {
-                timestamp = DateTimeOffset.Now,
-                action = "GpoSimulation",
-                executor,
-                simulationType,
-                targetUser,
-                targetComputer,
-                resultCount,
-            };
-            File.AppendAllText(_path, JsonSerializer.Serialize(entry, _jsonOptions) + Environment.NewLine);
-        }
-        catch
-        {
-            // 参照ログの書き込み失敗で参照操作を妨げない。
-        }
-    }
+            timestamp = DateTimeOffset.Now,
+            action = "GpoSimulation",
+            executor,
+            simulationType,
+            targetUser,
+            targetComputer,
+            resultCount,
+        });
 
     public void LogOperationPlan(string executor, string targetSam, int attrChangeCount, int groupAddCount, int groupRemoveCount)
+        => Append(new
+        {
+            timestamp = DateTimeOffset.Now,
+            action = "OperationPlanCreated",
+            executor,
+            targetUser = targetSam,
+            plannedAttributeChanges = attrChangeCount,
+            plannedGroupAdds = groupAddCount,
+            plannedGroupRemoves = groupRemoveCount,
+        });
+
+    private void Append(object entry)
     {
         try
         {
             var directory = Path.GetDirectoryName(_path);
             if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
 
-            var entry = new
-            {
-                timestamp = DateTimeOffset.Now,
-                action = "OperationPlanCreated",
-                executor,
-                targetUser = targetSam,
-                plannedAttributeChanges = attrChangeCount,
-                plannedGroupAdds = groupAddCount,
-                plannedGroupRemoves = groupRemoveCount,
-            };
             File.AppendAllText(_path, JsonSerializer.Serialize(entry, _jsonOptions) + Environment.NewLine);
         }
         catch

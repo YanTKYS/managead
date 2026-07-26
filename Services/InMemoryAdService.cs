@@ -180,12 +180,7 @@ public class InMemoryAdService : IAdService
     }
 
     public ChangeSet BuildComputerChangeSet(AdComputer current, string newDescription)
-    {
-        var cs = new ChangeSet { TargetSamAccountName = current.Name, TargetDisplayName = current.DnsHostName };
-        if (!string.Equals(current.Description, newDescription, StringComparison.Ordinal))
-            cs.Changes.Add(new("説明 (description)", current.Description, newDescription) { LdapAttribute = "description" });
-        return cs;
-    }
+        => AdChangeSetFactory.ForComputerDescription(current, newDescription);
 
     public AdGroupDetail? GetGroupDetail(string groupNameOrDn)
     {
@@ -270,16 +265,5 @@ public class InMemoryAdService : IAdService
     }
 
     public ChangeSet BuildChangeSet(AdUser current, string newMail, string newDisplayName, string newSurname, string newGivenName)
-    {
-        var cs = new ChangeSet { TargetSamAccountName = current.SamAccountName, TargetDisplayName = current.DisplayName };
-        if (!string.Equals(current.Mail, newMail, StringComparison.Ordinal))
-            cs.Changes.Add(new(EditableAttributeDefs.Mail.DisplayName, current.Mail, newMail) { LdapAttribute = EditableAttributeDefs.Mail.LdapAttribute });
-        if (!string.Equals(current.DisplayName, newDisplayName, StringComparison.Ordinal))
-            cs.Changes.Add(new(EditableAttributeDefs.DisplayName.DisplayName, current.DisplayName, newDisplayName) { LdapAttribute = EditableAttributeDefs.DisplayName.LdapAttribute });
-        if (!string.Equals(current.Surname, newSurname, StringComparison.Ordinal))
-            cs.Changes.Add(new(EditableAttributeDefs.Surname.DisplayName, current.Surname, newSurname) { LdapAttribute = EditableAttributeDefs.Surname.LdapAttribute });
-        if (!string.Equals(current.GivenName, newGivenName, StringComparison.Ordinal))
-            cs.Changes.Add(new(EditableAttributeDefs.GivenName.DisplayName, current.GivenName, newGivenName) { LdapAttribute = EditableAttributeDefs.GivenName.LdapAttribute });
-        return cs;
-    }
+        => AdChangeSetFactory.ForUser(current, newMail, newDisplayName, newSurname, newGivenName);
 }
