@@ -7,6 +7,9 @@ public class DirectoryServicesAdReadService : IAdService
 {
     private const int SearchPageSize = 200;
 
+    // グループメンバーの DN をまとめて解決するときの 1 回あたりの件数。
+    private const int MemberLookupChunkSize = 50;
+
     private readonly AppPolicy _policy;
     private string? _cachedDefaultNamingContext;
 
@@ -14,9 +17,6 @@ public class DirectoryServicesAdReadService : IAdService
     {
         _policy = policy;
     }
-
-    public IReadOnlyList<AdUser> SearchUsers(string keyword)
-        => SearchUsers(new AdUserSearchCriteria { Keyword = keyword });
 
     public IReadOnlyList<AdUser> SearchUsers(AdUserSearchCriteria criteria)
     {
@@ -42,7 +42,7 @@ public class DirectoryServicesAdReadService : IAdService
                 using var root = new DirectoryEntry($"LDAP://{baseDn}");
                 using var ds = new DirectorySearcher(root)
                 {
-                    Filter = $"(&(objectClass=user)(sAMAccountName={EscapeLdap(samAccountName)}))"
+                    Filter = $"(&(objectClass=user)(sAMAccountName={LdapText.EscapeFilterValue(samAccountName)}))"
                 };
                 AddDetailUserProperties(ds);
                 var r = ds.FindOne();
@@ -72,7 +72,7 @@ public class DirectoryServicesAdReadService : IAdService
 
         try
         {
-            var escaped = EscapeLdap(term);
+            var escaped = LdapText.EscapeFilterValue(term);
             var groups = Search<AdGroup>(
                 GetGroupSearchBases(),
                 $"(&(objectClass=group)(|(cn=*{escaped}*)(name=*{escaped}*)(sAMAccountName=*{escaped}*)))",
@@ -88,27 +88,6 @@ public class DirectoryServicesAdReadService : IAdService
         catch (Exception ex)
         {
             throw new InvalidOperationException("ADグループ検索の実行中にエラーが発生しました。", ex);
-        }
-    }
-
-    public IReadOnlyList<AdUser> GetGroupMembers(string groupName)
-    {
-        try
-        {
-            var groupDn = ResolveGroupDistinguishedName(groupName);
-            if (string.IsNullOrWhiteSpace(groupDn)) return Array.Empty<AdUser>();
-
-            var members = Search<AdUser>(
-                GetSearchBases(),
-                $"(&(objectClass=user)(!(objectClass=computer))(memberOf={EscapeLdap(groupDn)}))",
-                AddSearchUserProperties,
-                MapUserUnlessExcluded);
-
-            return members.OrderBy(u => u.SamAccountName, StringComparer.OrdinalIgnoreCase).ToList();
-        }
-        catch (Exception ex)
-        {
-            throw new InvalidOperationException("ADグループメンバー取得の実行中にエラーが発生しました。", ex);
         }
     }
 
@@ -185,7 +164,7 @@ public class DirectoryServicesAdReadService : IAdService
                 using var root = new DirectoryEntry($"LDAP://{baseDn}");
                 using var ds = new DirectorySearcher(root)
                 {
-                    Filter = $"(&(objectClass=computer)(name={EscapeLdap(name)}))"
+                    Filter = $"(&(objectClass=computer)(name={LdapText.EscapeFilterValue(name)}))"
                 };
                 AddDetailComputerProperties(ds);
                 var r = ds.FindOne();
@@ -237,24 +216,17 @@ public class DirectoryServicesAdReadService : IAdService
                     .ToList();
             }
 
-            var userMembers = new List<AdUser>();
-            var computerNames = new List<string>();
-            var groupNames = new List<string>();
             var directMemberDns = ReadGroupMemberDns(groupDn);
-
-            foreach (var memberDn in directMemberDns)
-            {
-                var member = ReadGroupMember(memberDn);
-                if (member.User is not null) userMembers.Add(member.User);
-                else if (!string.IsNullOrWhiteSpace(member.ComputerName)) computerNames.Add(member.ComputerName);
-                else if (!string.IsNullOrWhiteSpace(member.GroupName)) groupNames.Add(member.GroupName);
-            }
+            var members = ReadGroupMembers(directMemberDns);
+            var userMembers = members.Users;
+            var computerNames = members.ComputerNames;
+            var groupNames = members.GroupNames;
 
             // member 属性が読めない環境向けのフォールバック。
             // 直接メンバーを優先し、0件の場合のみ backlink(memberOf) 検索を試す。
             if (directMemberDns.Count == 0)
             {
-                var escapedGroupDn = EscapeLdap(groupDn);
+                var escapedGroupDn = LdapText.EscapeFilterValue(groupDn);
                 var defaultBase = new[] { GetDefaultNamingContext() };
 
                 userMembers.AddRange(Search<AdUser>(
@@ -309,7 +281,7 @@ public class DirectoryServicesAdReadService : IAdService
             using var root = new DirectoryEntry($"LDAP://{GetDefaultNamingContext()}");
             using var ds = new DirectorySearcher(root)
             {
-                Filter = $"(&(objectClass=user)(!(objectClass=computer))(sAMAccountName={EscapeLdap(samAccountName)}))"
+                Filter = $"(&(objectClass=user)(!(objectClass=computer))(sAMAccountName={LdapText.EscapeFilterValue(samAccountName)}))"
             };
             AddSearchUserProperties(ds);
             var r = ds.FindOne();
@@ -457,8 +429,8 @@ public class DirectoryServicesAdReadService : IAdService
         try
         {
             var filter = isComputer
-                ? $"(&(objectClass=computer)(name={EscapeLdap(name)}))"
-                : $"(&(objectClass=user)(!(objectClass=computer))(sAMAccountName={EscapeLdap(name)}))";
+                ? $"(&(objectClass=computer)(name={LdapText.EscapeFilterValue(name)}))"
+                : $"(&(objectClass=user)(!(objectClass=computer))(sAMAccountName={LdapText.EscapeFilterValue(name)}))";
             using var root = new DirectoryEntry($"LDAP://{defaultBase}");
             using var ds = new DirectorySearcher(root) { Filter = filter };
             ds.PropertiesToLoad.Add("distinguishedName");
@@ -539,7 +511,7 @@ public class DirectoryServicesAdReadService : IAdService
 
     private string BuildUserSearchFilter(AdUserSearchCriteria criteria)
     {
-        var keyword = EscapeLdap(criteria.Keyword.Trim());
+        var keyword = LdapText.EscapeFilterValue(criteria.Keyword.Trim());
         var filters = new List<string>
         {
             "(objectClass=user)",
@@ -547,7 +519,7 @@ public class DirectoryServicesAdReadService : IAdService
             $"(|(sAMAccountName=*{keyword}*)(displayName=*{keyword}*)(name=*{keyword}*)(mail=*{keyword}*))"
         };
 
-        if (!string.IsNullOrWhiteSpace(criteria.Department)) filters.Add($"(department=*{EscapeLdap(criteria.Department.Trim())}*)");
+        if (!string.IsNullOrWhiteSpace(criteria.Department)) filters.Add($"(department=*{LdapText.EscapeFilterValue(criteria.Department.Trim())}*)");
         if (criteria.HasMail == true) filters.Add("(mail=*)");
         if (criteria.HasMail == false) filters.Add("(!(mail=*))");
         if (!criteria.IncludeDisabled) filters.Add("(!(userAccountControl:1.2.840.113556.1.4.803:=2))");
@@ -602,27 +574,92 @@ public class DirectoryServicesAdReadService : IAdService
             .ToList();
     }
 
-    private static (AdUser? User, string ComputerName, string GroupName) ReadGroupMember(string memberDn)
+    /// <summary>グループの直接メンバーを種別ごとに振り分けた結果。</summary>
+    private sealed class GroupMembers
     {
-        using var root = new DirectoryEntry($"LDAP://{memberDn}");
-        using var ds = new DirectorySearcher(root) { Filter = "(objectClass=*)", SearchScope = SearchScope.Base };
-        ds.PropertiesToLoad.AddRange(new[]
+        public List<AdUser> Users { get; } = new();
+        public List<string> ComputerNames { get; } = new();
+        public List<string> GroupNames { get; } = new();
+    }
+
+    /// <summary>
+    /// メンバー DN を種別（ユーザー／コンピュータ／グループ）ごとに振り分ける。
+    /// DN 1 件ごとに問い合わせるとメンバー数の多いグループで画面が固まるため、
+    /// <see cref="MemberLookupChunkSize"/> 件ずつまとめて検索する。
+    /// まとめて取得できなかった DN（ドメイン外のオブジェクトなど）だけ個別に取得する。
+    /// </summary>
+    private GroupMembers ReadGroupMembers(IReadOnlyList<string> memberDns)
+    {
+        var members = new GroupMembers();
+        if (memberDns.Count == 0) return members;
+
+        var unresolvedDns = new List<string>();
+        foreach (var chunk in memberDns.Chunk(MemberLookupChunkSize))
+        {
+            var resolvedDns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            using (var root = new DirectoryEntry($"LDAP://{GetDefaultNamingContext()}"))
+            using (var ds = new DirectorySearcher(root) { Filter = BuildDnFilter(chunk), PageSize = SearchPageSize })
+            {
+                AddGroupMemberProperties(ds);
+
+                using var found = ds.FindAll();
+                foreach (SearchResult r in found)
+                {
+                    resolvedDns.Add(AdProperty.GetString(r, "distinguishedName"));
+                    AddGroupMember(members, r);
+                }
+            }
+
+            unresolvedDns.AddRange(chunk.Where(dn => !resolvedDns.Contains(dn)));
+        }
+
+        foreach (var memberDn in unresolvedDns)
+            AddGroupMemberByDn(members, memberDn);
+
+        return members;
+    }
+
+    private static string BuildDnFilter(IEnumerable<string> memberDns)
+        => $"(|{string.Concat(memberDns.Select(dn => $"(distinguishedName={LdapText.EscapeFilterValue(dn)})"))})";
+
+    /// <summary>まとめて取得できなかったメンバーを DN 直指定で取得する。</summary>
+    private static void AddGroupMemberByDn(GroupMembers members, string memberDn)
+    {
+        try
+        {
+            using var root = new DirectoryEntry($"LDAP://{memberDn}");
+            using var ds = new DirectorySearcher(root) { Filter = "(objectClass=*)", SearchScope = SearchScope.Base };
+            AddGroupMemberProperties(ds);
+
+            var r = ds.FindOne();
+            if (r is not null) AddGroupMember(members, r);
+        }
+        catch
+        {
+            // 1 件読めないメンバー（削除済み・参照できないドメインなど）でグループ詳細全体を失敗させない。
+        }
+    }
+
+    private static void AddGroupMember(GroupMembers members, SearchResult r)
+    {
+        var classes = AdProperty.GetStrings(r, "objectClass").ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var dn = AdProperty.GetString(r, "distinguishedName");
+
+        if (classes.Contains("user") && !classes.Contains("computer"))
+            members.Users.Add(DirectoryServicesUserMapper.MapUser(r));
+        else if (classes.Contains("computer"))
+            members.ComputerNames.Add(AdProperty.GetString(r, "name", AdProperty.GetString(r, "cn", dn)));
+        else if (classes.Contains("group"))
+            members.GroupNames.Add(AdProperty.GetString(r, "cn", AdProperty.GetString(r, "name", dn)));
+    }
+
+    private static void AddGroupMemberProperties(DirectorySearcher ds)
+        => ds.PropertiesToLoad.AddRange(new[]
         {
             "objectClass", "samAccountName", "displayName", "name", "sn", "givenName", "mail", "department",
             "title", "distinguishedName", "lastLogonTimestamp", "accountExpires", "userAccountControl", "cn"
         });
-
-        var r = ds.FindOne();
-        if (r is null) return (null, string.Empty, string.Empty);
-
-        var classes = AdProperty.GetStrings(r, "objectClass").ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        if (classes.Contains("user") && !classes.Contains("computer")) return (DirectoryServicesUserMapper.MapUser(r), string.Empty, string.Empty);
-        if (classes.Contains("computer")) return (null, AdProperty.GetString(r, "name", AdProperty.GetString(r, "cn", memberDn)), string.Empty);
-        if (classes.Contains("group")) return (null, string.Empty, AdProperty.GetString(r, "cn", AdProperty.GetString(r, "name", memberDn)));
-
-        return (null, string.Empty, string.Empty);
-    }
 
     private string ResolveGroupDistinguishedName(string groupName)
     {
@@ -644,14 +681,14 @@ public class DirectoryServicesAdReadService : IAdService
 
     private string BuildComputerSearchFilter(AdComputerSearchCriteria criteria)
     {
-        var keyword = EscapeLdap(criteria.Keyword.Trim());
+        var keyword = LdapText.EscapeFilterValue(criteria.Keyword.Trim());
         var filters = new List<string>
         {
             "(objectClass=computer)",
             $"(|(name=*{keyword}*)(dNSHostName=*{keyword}*)(sAMAccountName=*{keyword}*))"
         };
         if (!string.IsNullOrWhiteSpace(criteria.OperatingSystem))
-            filters.Add($"(operatingSystem=*{EscapeLdap(criteria.OperatingSystem.Trim())}*)");
+            filters.Add($"(operatingSystem=*{LdapText.EscapeFilterValue(criteria.OperatingSystem.Trim())}*)");
         if (criteria.HasDescription == true) filters.Add("(description=*)");
         if (criteria.HasDescription == false) filters.Add("(!(description=*))");
         if (!criteria.IncludeDisabled) filters.Add("(!(userAccountControl:1.2.840.113556.1.4.803:=2))");
@@ -689,6 +726,4 @@ public class DirectoryServicesAdReadService : IAdService
         if (string.IsNullOrWhiteSpace(value)) throw new InvalidOperationException("defaultNamingContext を取得できませんでした。");
         return _cachedDefaultNamingContext = value;
     }
-
-    private static string EscapeLdap(string value) => value.Replace("\\", "\\5c").Replace("*", "\\2a").Replace("(", "\\28").Replace(")", "\\29").Replace("\0", "\\00");
 }

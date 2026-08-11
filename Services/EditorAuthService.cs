@@ -21,7 +21,7 @@ public class EditorAuthService
             using var entry = new DirectoryEntry("LDAP://", domainUser, password, AuthenticationTypes.Secure);
             using var searcher = new DirectorySearcher(entry)
             {
-                Filter = $"(&(objectClass=user)(samAccountName={EscapeLdap(samAccountName)}))",
+                Filter = $"(&(objectClass=user)(samAccountName={LdapText.EscapeFilterValue(samAccountName)}))",
                 SizeLimit = 1
             };
             searcher.PropertiesToLoad.Add("samAccountName");
@@ -59,7 +59,7 @@ public class EditorAuthService
     {
         using var searcher = new DirectorySearcher(boundEntry)
         {
-            Filter = $"(&(objectClass=user)(samAccountName={EscapeLdap(samAccountName)})(memberOf={EscapeLdap(adminGroupDn)}))",
+            Filter = $"(&(objectClass=user)(samAccountName={LdapText.EscapeFilterValue(samAccountName)})(memberOf={LdapText.EscapeFilterValue(adminGroupDn)}))",
             SizeLimit = 1
         };
         searcher.PropertiesToLoad.Add("samAccountName");
@@ -70,7 +70,7 @@ public class EditorAuthService
     {
         using var searcher = new DirectorySearcher(boundEntry)
         {
-            Filter = $"(&(objectClass=user)(samAccountName={EscapeLdap(samAccountName)})(memberOf:1.2.840.113556.1.4.1941:={EscapeLdap(adminGroupDn)}))",
+            Filter = $"(&(objectClass=user)(samAccountName={LdapText.EscapeFilterValue(samAccountName)})(memberOf:1.2.840.113556.1.4.1941:={LdapText.EscapeFilterValue(adminGroupDn)}))",
             SizeLimit = 1
         };
         searcher.PropertiesToLoad.Add("samAccountName");
@@ -85,12 +85,4 @@ public class EditorAuthService
             return domainUser.Split('@', 2)[0];
         return domainUser;
     }
-
-    private static string EscapeLdap(string value)
-        => value
-            .Replace("\\", "\\5c")
-            .Replace("*", "\\2a")
-            .Replace("(", "\\28")
-            .Replace(")", "\\29")
-            .Replace("\0", "\\00");
 }
