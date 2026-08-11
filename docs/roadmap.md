@@ -101,5 +101,5 @@ ManageAdTool は、閉域ネットワーク向けの **Active Directory 参照�
 ## 運用メモ
 
 - PR 作成・更新時に GitHub Actions の build（ビルド・テスト）が走ります。
-- main への merge 後にも同じ build が走ります。
+- main への merge 後のビルドは行いません（PR 時点のビルド・テスト結果を正とする運用）。
 - release-build は手動実行でリリースタグ（例: `v1.0.0`）を指定して作成します。

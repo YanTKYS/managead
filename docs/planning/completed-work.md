@@ -386,4 +386,4 @@ AD 更新の対象範囲（ユーザー: mail / displayName / sn / givenName、�
 
 - 戻し用メモの見出しがユーザー・コンピュータで共通形式になった（コンピュータは `対象: <名前>（コンピュータ）`）。記録される戻し値そのものは変更していない。
 - 自動テストは AD 接続を伴わない単体テストのみで、実 AD 動作は引き続き `docs/operation/validation-*.md` に従って確認する。特に今回はグループ詳細の取得方法を変更したため、`docs/operation/validation-group-edit.md` / `validation-group-member-edit.md` の確認を推奨する。
-- `build.yml` に `pull_request` トリガーを追加し、PR 作成・更新時にもビルド・テストが走るようにした（従来は main merge 後のみ）。
+- `build.yml` のトリガーを `push`（main merge 後）から `pull_request`（PR 作成・更新時）に変更した。PR の時点でビルド・テスト結果を確認できるようにし、main merge 後の重複実行はしない運用にした。
