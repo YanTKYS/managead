@@ -1,35 +1,23 @@
 # ManageAdTool
 
-閉域ネットワーク向けの **Active Directory 参照・限定更新支援ツール（v1.0.1）** です。
+閉域ネットワーク向けの **Active Directory 参照・限定更新支援ツール** です。
 
 > **重要**: 本ツールは `DirectoryReadOnly` による実 AD 参照と、Domain Admins 認証後の限定的な属性更新（mail / displayName / sn / givenName / description）およびグループメンバー管理を行います。ユーザー無効化・退職処理・OU 移動・グループ作成削除・GPO 編集は行いません。
 
----
-
-## v1.0.1 UI改善版
-
-v1.0.1 では機能追加は行わず、WPF 画面の UI 改善を実施しました。
-
-- 画面上部にヘッダーバンドを追加し、現在のモード（DirectoryReadOnly: 「実AD参照・認証後に限定更新可能」 / InMemory: 「テスト用・実AD未接続」）を常時表示
-- 共通スタイル（`Styles/Theme.xaml`）を追加し、ボタン・DataGrid・TextBox の見た目を統一
-- 検索バーをカード風レイアウトに変更し、各タブの操作導線を整理
-- ユーザー詳細・グループ詳細・コンピュータ詳細の表示を見やすくした
-- グループ参照にメンバー件数表示を追加
-- ユーザー詳細タブの差分確認・限定更新実行ボタンを常時表示領域に配置（ウィンドウ縮小時も操作可能）
+> バージョンごとの変更履歴は `docs/release/release-note.md` を参照してください。
 
 ---
 
-## v1.0.0 本番初版の位置づけ
+## 画面構成
 
-- v0.9.6 で開発側打鍵テストを実施済みです。
-- v0.9.7 で実運用担当者による受入テストを実施済みです。
-- DirectoryReadOnly で実 AD のユーザー検索、属性表示、所属グループ表示、コンピュータ参照、グループ参照が大きな問題なく確認されました。
-- v1.0.0 は、上記の確認結果を踏まえた本番初版です。
-- 今後も参照専用方針を維持し、AD 更新系の機能は原則として追加しません。
+- 画面上部のヘッダーバンドに現在のモード（DirectoryReadOnly: 「実AD参照・認証後に限定更新可能」 / InMemory: 「テスト用・実AD未接続」）を常時表示します。
+- 共通スタイル（`Styles/Theme.xaml`）でボタン・DataGrid・TextBox の見た目を統一しています。
+- 検索バーはカード風レイアウトで、各タブの操作導線を統一しています。
+- ユーザー詳細タブの差分確認・限定更新実行ボタンは常時表示領域にあり、ウィンドウを縮小しても操作できます。
 
 ---
 
-## v1.0.0 時点の主な機能
+## 主な機能
 
 ### 参照
 - ユーザー検索
@@ -51,7 +39,7 @@ v1.0.1 では機能追加は行わず、WPF 画面の UI 改善を実施しま�
 
 ## できないこと / 行わないこと
 
-v1.0.0 では、次の操作は実装・提供しません。
+次の操作は実装・提供しません。
 
 - AD 更新
 - AD オブジェクト削除
@@ -114,7 +102,7 @@ ManageAdTool-vX.Y.Z/
 5. 操作に迷う場合は、アプリ画面の「ヘルプを開く」または `help/index.html` を参照する
 
 > **利用方針**: 必ず検証用 OU や確認済み設定で動作確認を完了してから、本番参照範囲を設定してください。  
-> v1.0.0 は参照専用です。AD 更新・削除・無効化・グループ変更・GPO 編集は行いません。
+> 参照専用ツールであり、限定更新機能（上記の属性・グループメンバー管理）以外の AD 更新・削除・無効化・GPO 編集は行いません。
 
 ---
 
@@ -137,7 +125,7 @@ ManageAdTool-vX.Y.Z/
 
 - appsettings.json にパスワードを保存しません。
 - ログ（audit.jsonl / auth.jsonl / write-audit.jsonl）にパスワードを記録しません。
-- v1.0.0 は参照専用運用のため、AD 更新のためのパスワード保存方式は採用しません。
+- 参照専用運用を基本としており、限定更新以外の AD 更新のためのパスワード保存方式は採用しません。
 
 ---
 
@@ -154,8 +142,8 @@ ManageAdTool-vX.Y.Z/
 
 - `ManageAdTool.Tests` は AD 接続を伴わない単体テストです。
 - 実 AD 環境での確認は `DirectoryReadOnly` で行います。
-- PR 時のビルドは行わず、main merge 後の GitHub Actions build を確認する運用です。
-- `release-build.yml` は手動実行で `v1.0.0` などのリリース ZIP を作成します。
+- PR 作成・更新時に GitHub Actions build（ビルド・テスト）が走ります（main merge 後のビルドは行いません）。
+- `release-build.yml` は手動実行でバージョンタグを指定してリリース ZIP を作成します。
 
 ```bash
 dotnet test ManageAdTool.Tests/ManageAdTool.Tests.csproj
@@ -169,8 +157,8 @@ dotnet build ManageAdTool.csproj -c Release
 | ファイル | 内容 |
 |---|---|
 | `help/index.html` | 一般利用者向けの単独ヘルプ（既定ブラウザで表示） |
-| `docs/roadmap.md` | v1.0.0 後のロードマップ |
-| `docs/backlog.md` | v1.0.0 後のバックログ |
+| `docs/roadmap.md` | 今後のロードマップ |
+| `docs/backlog.md` | 今後のバックログ |
 | `docs/acceptance-test-v0.9.7.md` | v0.9.7 受入テスト方針・完了記録 |
 | `docs/test-record-v0.9.7.md` | v0.9.7 受入テスト結果記録 |
 | `docs/operation/deploy.md` | 配布・閉域端末への持ち込み手順 |
