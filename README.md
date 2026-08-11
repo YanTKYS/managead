@@ -154,7 +154,7 @@ ManageAdTool-vX.Y.Z/
 
 - `ManageAdTool.Tests` は AD 接続を伴わない単体テストです。
 - 実 AD 環境での確認は `DirectoryReadOnly` で行います。
-- PR 時のビルドは行わず、main merge 後の GitHub Actions build を確認する運用です。
+- PR 作成・更新時と main merge 後の両方で GitHub Actions build（ビルド・テスト）が走ります。
 - `release-build.yml` は手動実行で `v1.0.0` などのリリース ZIP を作成します。
 
 ```bash
