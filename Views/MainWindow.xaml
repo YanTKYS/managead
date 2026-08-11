@@ -315,7 +315,8 @@
                                         ToolTip="選択中のユーザーを削除予定リストに追加します"/>
                             </StackPanel>
                             <DataGrid x:Name="GroupUserMemberGrid" Grid.Row="2"
-                                      AutoGenerateColumns="False" SelectionMode="Single">
+                                      AutoGenerateColumns="False" SelectionMode="Single"
+                                      IsReadOnly="True" CanUserAddRows="False" CanUserDeleteRows="False">
                                 <DataGrid.Columns>
                                     <DataGridTextColumn Header="SamAccountName" Binding="{Binding SamAccountName}" Width="2*"/>
                                     <DataGridTextColumn Header="DisplayName"    Binding="{Binding DisplayName}"    Width="2*"/>
@@ -831,7 +832,8 @@
                     <!-- Result DataGrid -->
                     <DataGrid x:Name="GpoResultGrid" Grid.Row="1"
                               AutoGenerateColumns="False" SelectionMode="Single"
-                              Margin="0,0,0,8" IsReadOnly="True">
+                              Margin="0,0,0,8" IsReadOnly="True"
+                              CanUserAddRows="False" CanUserDeleteRows="False">
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="GPO名"      Binding="{Binding GpoName}"     Width="3*"/>
                             <DataGridTextColumn Header="GPO ID"     Binding="{Binding GpoId}"       Width="3*"/>

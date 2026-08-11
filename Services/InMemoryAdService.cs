@@ -87,9 +87,6 @@ public class InMemoryAdService : IAdService
         ["GG_InfoPolicy"]  = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "sato.taro" }
     };
 
-    public IReadOnlyList<AdUser> SearchUsers(string keyword)
-        => SearchUsers(new AdUserSearchCriteria { Keyword = keyword });
-
     public IReadOnlyList<AdUser> SearchUsers(AdUserSearchCriteria criteria)
     {
         var keyword = criteria.Keyword.Trim();
@@ -124,15 +121,6 @@ public class InMemoryAdService : IAdService
             g.DistinguishedName.Contains(term, StringComparison.OrdinalIgnoreCase))
             .OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
-    }
-
-    public IReadOnlyList<AdUser> GetGroupMembers(string groupNameOrDn)
-    {
-        var name = groupNameOrDn.Contains(',', StringComparison.Ordinal)
-            ? _groups.FirstOrDefault(g => string.Equals(g.DistinguishedName, groupNameOrDn, StringComparison.OrdinalIgnoreCase))?.Name ?? groupNameOrDn
-            : groupNameOrDn;
-        if (!_directGroupMembers.TryGetValue(name, out var members)) return Array.Empty<AdUser>();
-        return members.Where(_users.ContainsKey).Select(sam => _users[sam]).ToList();
     }
 
     public IReadOnlyList<AdComputer> SearchComputers(AdComputerSearchCriteria criteria)

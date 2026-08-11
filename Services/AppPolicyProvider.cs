@@ -6,11 +6,19 @@ namespace ManageAdTool.Services;
 
 public static class AppPolicyProvider
 {
-    public static AppPolicy Load(string path = "appsettings.json")
-    {
-        if (!File.Exists(path)) return new AppPolicy();
+    private const string SettingsFileName = "appsettings.json";
 
-        using var fs = File.OpenRead(path);
+    /// <summary>
+    /// 設定を読み込む。path 省略時は exe と同じフォルダの appsettings.json を使う。
+    /// ショートカット起動や「管理者として実行」でカレントフォルダが変わっても
+    /// 設定が無視されないよう、実行ファイル基準で解決する。
+    /// </summary>
+    public static AppPolicy Load(string? path = null)
+    {
+        var settingsPath = path ?? ResolveDefaultSettingsPath();
+        if (!File.Exists(settingsPath)) return new AppPolicy();
+
+        using var fs = File.OpenRead(settingsPath);
         using var doc = JsonDocument.Parse(fs);
         if (!doc.RootElement.TryGetProperty("AppPolicy", out var node)) return new AppPolicy();
 
@@ -44,6 +52,12 @@ public static class AppPolicyProvider
 
             OperationChecklistItems        = ReadStringList(node, "OperationChecklistItems"),
         };
+    }
+
+    private static string ResolveDefaultSettingsPath()
+    {
+        var besideExecutable = Path.Combine(AppContext.BaseDirectory, SettingsFileName);
+        return File.Exists(besideExecutable) ? besideExecutable : SettingsFileName;
     }
 
     private static string ReadString(JsonElement node, string key, string fallback)

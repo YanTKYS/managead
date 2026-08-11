@@ -10,6 +10,13 @@
     <Compile Remove="ManageAdTool.Tests\**\*.cs" />
   </ItemGroup>
   <ItemGroup>
+    <!-- exe と同じフォルダに配置する。AppPolicyProvider は実行ファイル基準で読み込む。 -->
+    <None Update="appsettings.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+  <ItemGroup>
     <Content Include="help\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>

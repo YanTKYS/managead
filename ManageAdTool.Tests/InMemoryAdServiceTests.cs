@@ -11,7 +11,7 @@ public class InMemoryAdServiceTests
     [Fact]
     public void SearchUsers_FindsMatchingUserWithoutAdConnection()
     {
-        var users = _service.SearchUsers("sato");
+        var users = _service.SearchUsers(new AdUserSearchCriteria { Keyword = "sato" });
 
         var user = Assert.Single(users);
         Assert.Equal("sato.taro", user.SamAccountName);
@@ -36,11 +36,12 @@ public class InMemoryAdServiceTests
     }
 
     [Fact]
-    public void GetGroupMembers_ReturnsDirectUserMembers()
+    public void GetGroupDetail_ReturnsDirectUserMembers()
     {
-        var members = _service.GetGroupMembers("GG_OfficeUsers");
+        var detail = _service.GetGroupDetail("GG_OfficeUsers");
 
-        Assert.Equal(new[] { "sato.taro", "tanaka.hana" }, members.Select(m => m.SamAccountName).OrderBy(x => x).ToArray());
+        Assert.NotNull(detail);
+        Assert.Equal(new[] { "sato.taro", "tanaka.hana" }, detail!.UserMembers.Select(m => m.SamAccountName).ToArray());
     }
 
     [Fact]

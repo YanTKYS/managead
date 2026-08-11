@@ -27,11 +27,9 @@ public partial class MainWindow : Window
     private readonly bool _logPathWritable;
     private IReadOnlyList<AdUser> _lastSearchResults = Array.Empty<AdUser>();
     private AdUser? _selected;
-    private ChangeSet? _pending;
     private string _revertMemoText = string.Empty;
     private IReadOnlyList<AdComputer> _lastComputerSearchResults = Array.Empty<AdComputer>();
     private AdComputer? _selectedComputer;
-    private ChangeSet? _pendingComputer;
     private string _computerRevertMemoText = string.Empty;
 
     private record StagedUser(string Sam, string DisplayName, string Dn);
@@ -77,8 +75,8 @@ public partial class MainWindow : Window
         _vm = new MainWindowViewModel(_policy);
         _sessionTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
         _sessionTimer.Tick += SessionTimer_Tick;
-        _sessionTimer.Start();
         InitializeComponent();
+        _sessionTimer.Start();
         DataContext = _vm;
         if (!_policy.EnableOperationSupport)
             OperationSupportTab.Visibility = Visibility.Collapsed;
@@ -137,39 +135,35 @@ public partial class MainWindow : Window
         var domainUser = reAuthDlg.DomainUser!;
         var password = reAuthDlg.Password!;
 
-        try
+        AuthResult authResult;
+        using (WaitCursor())
         {
-            Mouse.OverrideCursor = Cursors.Wait;
-            var authResult = _authService.TryAuthenticate(domainUser, password, _policy);
-
-            if (!authResult.AuthSucceeded)
-            {
-                OutputBox.Text = "再認証に失敗しました。ユーザー名またはパスワードを確認してください。";
-                _authAuditLogger.Log("ReAuthFailed", domainUser, success: false, authResult.ErrorMessage ?? string.Empty);
-                return null;
-            }
-
-            if (!authResult.IsDomainAdmin)
-            {
-                OutputBox.Text = $"再認証したユーザー（{authResult.ResolvedUser}）は Domain Admins のメンバーではありません。";
-                _authAuditLogger.Log("ReAuthDenied", authResult.ResolvedUser, success: false, "Domain Admins 非メンバー");
-                return null;
-            }
-
-            if (!string.Equals(authResult.ResolvedUser, _vm.CurrentEditorUser, StringComparison.OrdinalIgnoreCase))
-            {
-                OutputBox.Text = "再認証ユーザーと編集セッションユーザーが一致しません。ログアウトして再度ログインしてください。";
-                _authAuditLogger.Log("ReAuthUserMismatch", authResult.ResolvedUser, success: false,
-                    $"session={_vm.CurrentEditorUser} reauth={authResult.ResolvedUser}");
-                return null;
-            }
-
-            return new ReAuthorizedEditor(domainUser, password, authResult.ResolvedUser);
+            authResult = _authService.TryAuthenticate(domainUser, password, _policy);
         }
-        finally
+
+        if (!authResult.AuthSucceeded)
         {
-            Mouse.OverrideCursor = null;
+            OutputBox.Text = "再認証に失敗しました。ユーザー名またはパスワードを確認してください。";
+            _authAuditLogger.Log("ReAuthFailed", domainUser, success: false, authResult.ErrorMessage ?? string.Empty);
+            return null;
         }
+
+        if (!authResult.IsDomainAdmin)
+        {
+            OutputBox.Text = $"再認証したユーザー（{authResult.ResolvedUser}）は Domain Admins のメンバーではありません。";
+            _authAuditLogger.Log("ReAuthDenied", authResult.ResolvedUser, success: false, "Domain Admins 非メンバー");
+            return null;
+        }
+
+        if (!string.Equals(authResult.ResolvedUser, _vm.CurrentEditorUser, StringComparison.OrdinalIgnoreCase))
+        {
+            OutputBox.Text = "再認証ユーザーと編集セッションユーザーが一致しません。ログアウトして再度ログインしてください。";
+            _authAuditLogger.Log("ReAuthUserMismatch", authResult.ResolvedUser, success: false,
+                $"session={_vm.CurrentEditorUser} reauth={authResult.ResolvedUser}");
+            return null;
+        }
+
+        return new ReAuthorizedEditor(domainUser, password, authResult.ResolvedUser);
     }
 
     /// <summary>監査ログが記録できない状態のとき、更新を続行してよいか確認する。</summary>
@@ -213,6 +207,28 @@ public partial class MainWindow : Window
         _auditLogger.Log(auditAction, dialog.FileName, rowCount, success: true);
     }
 
+    /// <summary>
+    /// AD への問い合わせ中は砂時計カーソルにする。
+    /// using で囲むことで、途中で return しても必ず元のカーソルに戻す。
+    /// </summary>
+    private static IDisposable WaitCursor()
+    {
+        Mouse.OverrideCursor = Cursors.Wait;
+        return new WaitCursorScope();
+    }
+
+    private sealed class WaitCursorScope : IDisposable
+    {
+        public void Dispose() => Mouse.OverrideCursor = null;
+    }
+
+    /// <summary>ListBox は同じリストを再設定しても表示が更新されないため、いったん解除してから設定する。</summary>
+    private static void SetListItems(System.Windows.Controls.ListBox list, IEnumerable<string> items)
+    {
+        list.ItemsSource = null;
+        list.ItemsSource = items.ToList();
+    }
+
     /// <summary>クリップボードは他プロセスがロックしていると例外になるため、失敗しても操作を止めない。</summary>
     private void CopyToClipboard(string text, string successMessage = "")
     {
@@ -244,11 +260,15 @@ public partial class MainWindow : Window
             return;
         }
 
-        var result = _authService.TryAuthenticate(domainUser, password, _policy);
+        AuthResult result;
+        using (WaitCursor())
+        {
+            result = _authService.TryAuthenticate(domainUser, password, _policy);
+        }
 
         if (!result.AuthSucceeded)
         {
-            OutputBox.Text = $"ログイン失敗: ユーザー名またはパスワードを確認してください。";
+            OutputBox.Text = "ログイン失敗: ユーザー名またはパスワードを確認してください。";
             _authAuditLogger.Log("LoginFailed", domainUser, success: false, result.ErrorMessage ?? string.Empty);
             return;
         }
@@ -271,7 +291,6 @@ public partial class MainWindow : Window
     {
         var user = _vm.CurrentEditorUser;
         _vm.EndSession();
-        _pending = null;
         if (_selected is not null) EvaluateEditability();
         OutputBox.Text = "ログアウトしました";
         if (!string.IsNullOrEmpty(user))
@@ -290,14 +309,15 @@ public partial class MainWindow : Window
 
         try
         {
-            var results = _ad.SearchUsers(criteria);
-            _selected = null;
-            _pending = null;
-            _vm.SetPendingReady(false);
+            IReadOnlyList<AdUser> results;
+            using (WaitCursor())
+            {
+                results = _ad.SearchUsers(criteria);
+            }
+
             _lastSearchResults = results;
             SearchResultGrid.ItemsSource = results;
-            UserDetailBox.Text = string.Empty;
-            GroupListBox.Text = string.Empty;
+            ClearUserDetail();
             var exceeded = results.Count >= _policy.MaxSearchResults;
             OutputBox.Text = exceeded
                 ? $"検索結果: {results.Count}件（上限 {_policy.MaxSearchResults} 件に達しました。検索条件を絞り込んでください）"
@@ -307,7 +327,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             ClearSearchResults();
-            OutputBox.Text = $"検索に失敗しました。ネットワーク接続またはAD設定を確認してください。";
+            OutputBox.Text = "検索に失敗しました。ネットワーク接続またはAD設定を確認してください。";
             _auditLogger.Log("UserSearch", FormatCriteria(criteria), 0, success: false, FormatErrorForLog(ex));
         }
     }
@@ -315,23 +335,27 @@ public partial class MainWindow : Window
     private void SearchResultGrid_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
         _selected = SearchResultGrid.SelectedItem as AdUser;
-        _pending = null;
         _vm.SetPendingReady(false);
         _revertMemoText = string.Empty;
         CopyRevertMemoButton.IsEnabled = false;
-        if (_selected is null) return;
+        if (_selected is null)
+        {
+            // 検索し直したときに前のユーザーの値が編集欄に残らないようにする。
+            ClearUserDetail();
+            EvaluateEditability();
+            return;
+        }
 
-        EditMailBox.Text = _selected.Mail;
-        EditDisplayNameBox.Text = _selected.DisplayName;
-        EditSurnameBox.Text = _selected.Surname;
-        EditGivenNameBox.Text = _selected.GivenName;
-        SamAccountNameReadBox.Text = _selected.SamAccountName;
-        UserDetailBox.Text = FormatUserDetails(_selected);
+        ShowUserDetail(_selected);
         try
         {
-            var groups = _ad.GetUserGroups(_selected.SamAccountName)
-                .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            List<string> groups;
+            using (WaitCursor())
+            {
+                groups = _ad.GetUserGroups(_selected.SamAccountName)
+                    .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
             GroupListBox.Text = string.Join(Environment.NewLine, groups);
             OutputBox.Text = $"詳細表示: {_selected.SamAccountName} / 所属グループ {groups.Count}件";
             _auditLogger.Log("UserDetail", _selected.SamAccountName, 1, success: true);
@@ -339,7 +363,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            OutputBox.Text = $"詳細取得に失敗しました。ネットワーク接続を確認してください。";
+            OutputBox.Text = "詳細取得に失敗しました。ネットワーク接続を確認してください。";
             GroupListBox.Text = string.Empty;
             _auditLogger.Log("UserDetail", _selected.SamAccountName, 0, success: false, FormatErrorForLog(ex));
         }
@@ -347,14 +371,9 @@ public partial class MainWindow : Window
         EvaluateEditability();
     }
 
+    // 入力が変わったら差分確認をやり直してもらう（確認済みでない内容で更新させない）。
     private void EditInput_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
-    {
-        if (_pending is not null)
-        {
-            _pending = null;
-            _vm.SetPendingReady(false);
-        }
-    }
+        => _vm.SetPendingReady(false);
 
     private void GroupSearch_Click(object sender, RoutedEventArgs e)
     {
@@ -368,7 +387,12 @@ public partial class MainWindow : Window
 
         try
         {
-            var groups = _ad.SearchGroups(keyword);
+            IReadOnlyList<AdGroup> groups;
+            using (WaitCursor())
+            {
+                groups = _ad.SearchGroups(keyword);
+            }
+
             _selectedGroup = null;
             _selectedGroupDetail = null;
             ClearGroupDetail();
@@ -398,8 +422,11 @@ public partial class MainWindow : Window
 
         try
         {
-            Mouse.OverrideCursor = Cursors.Wait;
-            var detail = _ad.GetGroupDetail(_selectedGroup.DistinguishedName);
+            AdGroupDetail? detail;
+            using (WaitCursor())
+            {
+                detail = _ad.GetGroupDetail(_selectedGroup.DistinguishedName);
+            }
             _selectedGroupDetail = detail;
 
             if (detail is null)
@@ -408,12 +435,9 @@ public partial class MainWindow : Window
                 return;
             }
 
-            GroupUserMemberGrid.ItemsSource = detail.UserMembers;
-            GroupDetailBox.Text = FormatGroupDetail(detail);
-            GroupOtherMembersBox.Text = FormatGroupOtherMembers(detail);
+            ShowGroupDetail(detail);
 
             var total = detail.UserMembers.Count + detail.ComputerMemberNames.Count + detail.GroupMemberNames.Count;
-            GroupMemberCountText.Text = $"ユーザー {detail.UserMembers.Count} 名　合計 {total} 件";
             OutputBox.Text = $"グループ詳細表示: {detail.Name} / ユーザー{detail.UserMembers.Count}名 / コンピュータ{detail.ComputerMemberNames.Count}台 / ネストグループ{detail.GroupMemberNames.Count}件 / 合計{total}件";
             _auditLogger.Log("GroupDetail", _selectedGroup.Name, total, success: true);
         }
@@ -421,10 +445,6 @@ public partial class MainWindow : Window
         {
             OutputBox.Text = "グループ詳細の取得に失敗しました。ネットワーク接続を確認してください。";
             _auditLogger.Log("GroupDetail", _selectedGroup.Name, 0, success: false, FormatErrorForLog(ex));
-        }
-        finally
-        {
-            Mouse.OverrideCursor = null;
         }
 
         EvaluateGroupEditability();
@@ -462,8 +482,12 @@ public partial class MainWindow : Window
 
         try
         {
-            Mouse.OverrideCursor = Cursors.Wait;
-            var user = _ad.FindUserForGroupAdd(sam);
+            AdUser? user;
+            using (WaitCursor())
+            {
+                user = _ad.FindUserForGroupAdd(sam);
+            }
+
             if (user is null)
             {
                 OutputBox.Text = $"ユーザー「{sam}」がADに見つかりません。SamAccountName を確認してください。";
@@ -479,10 +503,6 @@ public partial class MainWindow : Window
         {
             OutputBox.Text = "ユーザー検索に失敗しました。ネットワーク接続を確認してください。";
             _auditLogger.Log("GroupAddUserLookup", sam, 0, success: false, FormatErrorForLog(ex));
-        }
-        finally
-        {
-            Mouse.OverrideCursor = null;
         }
     }
 
@@ -601,7 +621,7 @@ public partial class MainWindow : Window
 
         try
         {
-            var ouMatched = _policy.EditableGroupOuDns.Any(ou => IsUnderOu(group.DistinguishedName, ou));
+            var ouMatched = _policy.EditableGroupOuDns.Any(ou => LdapText.IsUnderOu(group.DistinguishedName, ou));
             if (!ouMatched)
             {
                 OutputBox.Text = "対象グループが EditableGroupOuDns の許可OU外のため更新できません。";
@@ -734,9 +754,7 @@ public partial class MainWindow : Window
             if (verifiedDetail is not null)
             {
                 _selectedGroupDetail = verifiedDetail;
-                GroupUserMemberGrid.ItemsSource = verifiedDetail.UserMembers;
-                GroupDetailBox.Text = FormatGroupDetail(verifiedDetail);
-                GroupOtherMembersBox.Text = FormatGroupOtherMembers(verifiedDetail);
+                ShowGroupDetail(verifiedDetail);
             }
 
             OutputBox.Text = BuildGroupSuccessOutput(group.Name, group.DistinguishedName,
@@ -754,7 +772,7 @@ public partial class MainWindow : Window
         if (!_vm.IsReadOnlyMode) { ApplyGroupEditability(false, "DirectoryReadOnly モードが必要です"); return; }
         if (!_vm.IsEditSessionActive) { ApplyGroupEditability(false, "編集セッション未開始（ログインしてください）"); return; }
         if (_policy.EditableGroupOuDns.Count == 0) { ApplyGroupEditability(false, "EditableGroupOuDns 未設定のため更新不可"); return; }
-        if (!_policy.EditableGroupOuDns.Any(ou => IsUnderOu(_selectedGroup.DistinguishedName, ou))) { ApplyGroupEditability(false, "対象グループが許可OU外"); return; }
+        if (!_policy.EditableGroupOuDns.Any(ou => LdapText.IsUnderOu(_selectedGroup.DistinguishedName, ou))) { ApplyGroupEditability(false, "対象グループが許可OU外"); return; }
         if (_policy.ProtectedGroupDns.Any(dn => string.Equals(dn, _selectedGroup.DistinguishedName, StringComparison.OrdinalIgnoreCase))) { ApplyGroupEditability(false, "保護グループのため編集不可"); return; }
         if (_policy.ProtectedGroupNames.Any(n => string.Equals(n, _selectedGroup.Name, StringComparison.OrdinalIgnoreCase))) { ApplyGroupEditability(false, "保護グループ名のため編集不可"); return; }
         ApplyGroupEditability(true, string.Empty);
@@ -773,10 +791,8 @@ public partial class MainWindow : Window
 
     private void RefreshGroupStagingLists()
     {
-        GroupAddStagingList.ItemsSource = null;
-        GroupAddStagingList.ItemsSource = _groupAddStaging.Select(u => $"{u.Sam}（{u.DisplayName}）").ToList();
-        GroupRemoveStagingList.ItemsSource = null;
-        GroupRemoveStagingList.ItemsSource = _groupRemoveStaging.Select(u => $"{u.Sam}（{u.DisplayName}）").ToList();
+        SetListItems(GroupAddStagingList, _groupAddStaging.Select(u => $"{u.Sam}（{u.DisplayName}）"));
+        SetListItems(GroupRemoveStagingList, _groupRemoveStaging.Select(u => $"{u.Sam}（{u.DisplayName}）"));
     }
 
     private void ClearGroupResults()
@@ -784,6 +800,16 @@ public partial class MainWindow : Window
         GroupSearchResultGrid.ItemsSource = Array.Empty<AdGroup>();
         ClearGroupDetail();
         ClearGroupStaging();
+    }
+
+    private void ShowGroupDetail(AdGroupDetail detail)
+    {
+        GroupUserMemberGrid.ItemsSource = detail.UserMembers;
+        GroupDetailBox.Text = FormatGroupDetail(detail);
+        GroupOtherMembersBox.Text = FormatGroupOtherMembers(detail);
+
+        var total = detail.UserMembers.Count + detail.ComputerMemberNames.Count + detail.GroupMemberNames.Count;
+        GroupMemberCountText.Text = $"ユーザー {detail.UserMembers.Count} 名　合計 {total} 件";
     }
 
     private void ClearGroupDetail()
@@ -899,9 +925,9 @@ public partial class MainWindow : Window
     private void Preview_Click(object sender, RoutedEventArgs e)
     {
         if (!_vm.CanEdit || _selected is null) return;
-        _pending = BuildUserChangeSet(_selected);
-        _vm.SetPendingReady(_pending.Changes.Count > 0);
-        OutputBox.Text = FormatChangePreview(_pending, "差分確認");
+        var changeSet = BuildUserChangeSet(_selected);
+        _vm.SetPendingReady(changeSet.Changes.Count > 0);
+        OutputBox.Text = FormatChangePreview(changeSet, "対象");
     }
 
     private ChangeSet BuildUserChangeSet(AdUser user)
@@ -986,7 +1012,7 @@ public partial class MainWindow : Window
                 return;
             }
 
-            var ouMatched = _policy.AllowedTargetOuDns.Any(ou => IsUnderOu(currentUser.DistinguishedName, ou));
+            var ouMatched = _policy.AllowedTargetOuDns.Any(ou => LdapText.IsUnderOu(currentUser.DistinguishedName, ou));
             if (!ouMatched)
             {
                 OutputBox.Text = "対象ユーザーが許可OU外のため更新できません。（更新前の再確認結果）";
@@ -1046,6 +1072,13 @@ public partial class MainWindow : Window
             try { verifiedUser = _ad.GetUser(currentUser.SamAccountName); } catch { }
 
             var revertCandidate = changeSet.Changes.ToDictionary(c => c.Field, c => c.Before);
+            var verifiedValues = verifiedUser is null ? null : new Dictionary<string, string>
+            {
+                ["mail"] = verifiedUser.Mail,
+                ["displayName"] = verifiedUser.DisplayName,
+                ["sn"] = verifiedUser.Surname,
+                ["givenName"] = verifiedUser.GivenName
+            };
 
             var auditEntry = new WriteAuditEntry
             {
@@ -1058,13 +1091,7 @@ public partial class MainWindow : Window
                 TargetDn = currentUser.DistinguishedName,
                 Changes = changeSet.Changes,
                 Success = true,
-                VerifiedAfterUpdate = verifiedUser is null ? null : new Dictionary<string, string>
-                {
-                    ["mail"] = verifiedUser.Mail,
-                    ["displayName"] = verifiedUser.DisplayName,
-                    ["sn"] = verifiedUser.Surname,
-                    ["givenName"] = verifiedUser.GivenName
-                },
+                VerifiedAfterUpdate = verifiedValues,
                 RevertCandidate = revertCandidate,
                 AllowedTargetOuMatched = true,
                 ExcludedAccountMatched = false
@@ -1078,20 +1105,16 @@ public partial class MainWindow : Window
                     $"target={currentUser.SamAccountName} write-audit.jsonl への保存失敗");
 
             _selected = verifiedUser ?? currentUser;
-            EditMailBox.Text = _selected.Mail;
-            EditDisplayNameBox.Text = _selected.DisplayName;
-            EditSurnameBox.Text = _selected.Surname;
-            EditGivenNameBox.Text = _selected.GivenName;
-            SamAccountNameReadBox.Text = _selected.SamAccountName;
-            UserDetailBox.Text = FormatUserDetails(_selected);
-            _pending = null;
+            ShowUserDetail(_selected);
             _vm.SetPendingReady(false);
 
             // 戻し用メモを保存してボタンを有効化
-            _revertMemoText = BuildRevertMemo(currentUser.SamAccountName, currentUser.DisplayName, revertCandidate);
+            _revertMemoText = BuildRevertMemo($"{currentUser.SamAccountName}（{currentUser.DisplayName}）", revertCandidate);
             CopyRevertMemoButton.IsEnabled = true;
 
-            OutputBox.Text = BuildSuccessOutput(currentUser, changeSet, verifiedUser, auditSaved);
+            OutputBox.Text = BuildSuccessOutput(
+                $"{currentUser.SamAccountName}（{currentUser.DisplayName}）",
+                currentUser.DistinguishedName, changeSet, verifiedValues, auditSaved);
         }
         finally
         {
@@ -1099,40 +1122,38 @@ public partial class MainWindow : Window
         }
     }
 
-    private static string BuildSuccessOutput(AdUser target, ChangeSet changeSet, AdUser? verifiedUser, bool auditSaved)
+    /// <summary>
+    /// 更新成功時の結果表示を組み立てる（ユーザー／コンピュータ共通）。
+    /// verifiedValues は LDAP属性名 → 更新後のAD値。AD再取得に失敗した場合は null を渡す。
+    /// </summary>
+    private static string BuildSuccessOutput(string targetLabel, string targetDn, ChangeSet changeSet,
+        IReadOnlyDictionary<string, string>? verifiedValues, bool auditSaved)
     {
         var lines = new List<string>
         {
-            $"更新成功: {target.SamAccountName}（{target.DisplayName}）",
+            $"更新成功: {targetLabel}",
             string.Empty,
             "対象DN:",
-            $"  {target.DistinguishedName}",
+            $"  {targetDn}",
             string.Empty,
             "更新内容:"
         };
 
         foreach (var change in changeSet.Changes)
         {
-            string verifiedVal;
-            if (verifiedUser is null)
-                verifiedVal = "（AD再取得失敗）";
+            string verifiedValue;
+            if (verifiedValues is null)
+                verifiedValue = "（AD再取得失敗）";
             else
-                verifiedVal = change.LdapAttribute switch
-                {
-                    "mail" => verifiedUser.Mail,
-                    "displayName" => verifiedUser.DisplayName,
-                    "sn" => verifiedUser.Surname,
-                    "givenName" => verifiedUser.GivenName,
-                    _ => "（不明）"
-                };
+                verifiedValue = verifiedValues.TryGetValue(change.LdapAttribute, out var value) ? value : "（不明）";
 
             lines.Add($"  - {change.Field}");
             lines.Add($"    変更前: {change.Before}");
             lines.Add($"    変更後: {change.After}");
-            lines.Add($"    AD再取得: {verifiedVal}");
+            lines.Add($"    AD再取得: {verifiedValue}");
         }
 
-        if (verifiedUser is null)
+        if (verifiedValues is null)
         {
             lines.Add(string.Empty);
             lines.Add("※ 更新後のAD再取得に失敗しました。ADUCで手動確認してください。");
@@ -1152,12 +1173,12 @@ public partial class MainWindow : Window
         return string.Join(Environment.NewLine, lines);
     }
 
-    private static string BuildRevertMemo(string sam, string displayName, Dictionary<string, string> revertValues)
+    private static string BuildRevertMemo(string targetLabel, Dictionary<string, string> revertValues)
     {
         var lines = new List<string>
         {
             $"戻し候補メモ (ManageAdTool v{AppInfo.Version})",
-            $"対象: {sam}（{displayName}）",
+            $"対象: {targetLabel}",
             $"記録日時: {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}",
             "戻し値:"
         };
@@ -1220,6 +1241,28 @@ public partial class MainWindow : Window
     {
         _lastSearchResults = Array.Empty<AdUser>();
         SearchResultGrid.ItemsSource = Array.Empty<AdUser>();
+        ClearUserDetail();
+    }
+
+    private void ShowUserDetail(AdUser user)
+    {
+        EditMailBox.Text = user.Mail;
+        EditDisplayNameBox.Text = user.DisplayName;
+        EditSurnameBox.Text = user.Surname;
+        EditGivenNameBox.Text = user.GivenName;
+        SamAccountNameReadBox.Text = user.SamAccountName;
+        UserDetailBox.Text = FormatUserDetails(user);
+    }
+
+    private void ClearUserDetail()
+    {
+        _selected = null;
+        _vm.SetPendingReady(false);
+        EditMailBox.Text = string.Empty;
+        EditDisplayNameBox.Text = string.Empty;
+        EditSurnameBox.Text = string.Empty;
+        EditGivenNameBox.Text = string.Empty;
+        SamAccountNameReadBox.Text = string.Empty;
         UserDetailBox.Text = string.Empty;
         GroupListBox.Text = string.Empty;
     }
@@ -1249,33 +1292,38 @@ public partial class MainWindow : Window
     }
 
     private static string BuildSearchResultsCsv(IEnumerable<AdUser> users)
-    {
-        var lines = new List<string>
-        {
-            string.Join(",", new[]
+        => BuildCsv(
+            new[]
             {
                 "SamAccountName", "DisplayName", "Surname", "GivenName", "Name", "Mail",
                 "Enabled", "UserAccountControl", "LastLogonTimestamp", "AccountExpires", "DistinguishedName"
-            }.Select(CsvEscape))
-        };
+            },
+            users.Select(user => new[]
+            {
+                user.SamAccountName, user.DisplayName, user.Surname, user.GivenName, user.Name, user.Mail,
+                FormatBool(user.Enabled), FormatNullable(user.UserAccountControl),
+                FormatDateTime(user.LastLogonAt), FormatDateTime(user.AccountExpiresAt), user.DistinguishedName
+            }));
 
-        lines.AddRange(users.Select(user => string.Join(",", new[]
-        {
-            user.SamAccountName, user.DisplayName, user.Surname, user.GivenName, user.Name, user.Mail,
-            FormatBool(user.Enabled), FormatNullable(user.UserAccountControl),
-            FormatDateTime(user.LastLogonAt), FormatDateTime(user.AccountExpiresAt), user.DistinguishedName
-        }.Select(CsvEscape))));
-
-        return string.Join(Environment.NewLine, lines) + Environment.NewLine;
-    }
-
-    private static string FormatChangePreview(ChangeSet cs, string operation)
+    /// <summary>差分確認の表示を組み立てる（ユーザー／コンピュータ共通）。</summary>
+    private static string FormatChangePreview(ChangeSet cs, string targetLabel)
     {
         if (cs.Changes.Count == 0) return "差分なし（更新不要）";
-        var lines = new List<string> { $"対象: {cs.TargetSamAccountName}（{cs.TargetDisplayName}）", $"操作: {operation}" };
+        var lines = new List<string> { $"{targetLabel}: {cs.TargetSamAccountName}（{cs.TargetDisplayName}）", "操作: 差分確認" };
         lines.AddRange(cs.Changes.Select(c => $"- {c.Field}（{c.LdapAttribute}）: 「{c.Before}」→「{c.After}」"));
         return string.Join(Environment.NewLine, lines);
     }
+
+    /// <summary>ヘッダー行と各行を CSV（各値をダブルクォートで囲む）にする。</summary>
+    private static string BuildCsv(IReadOnlyList<string> headers, IEnumerable<IReadOnlyList<string>> rows)
+    {
+        var lines = new List<string> { FormatCsvRow(headers) };
+        lines.AddRange(rows.Select(FormatCsvRow));
+        return string.Join(Environment.NewLine, lines) + Environment.NewLine;
+    }
+
+    private static string FormatCsvRow(IReadOnlyList<string> values)
+        => string.Join(",", values.Select(CsvEscape));
 
     private static string FormatCriteria(AdUserSearchCriteria criteria)
     {
@@ -1291,11 +1339,6 @@ public partial class MainWindow : Window
     private static string FormatErrorForLog(Exception ex)
         => ex.InnerException is null ? ex.Message : $"{ex.Message} / {ex.InnerException.Message}";
 
-    private static bool IsUnderOu(string distinguishedName, string ouDn)
-        => !string.IsNullOrWhiteSpace(distinguishedName)
-            && !string.IsNullOrWhiteSpace(ouDn)
-            && distinguishedName.EndsWith($",{ouDn}", StringComparison.OrdinalIgnoreCase);
-
     // ── Computer tab ───────────────────────────────────────────────────────────
 
     private void ComputerSearch_Click(object sender, RoutedEventArgs e)
@@ -1310,14 +1353,15 @@ public partial class MainWindow : Window
 
         try
         {
-            var results = _ad.SearchComputers(criteria);
-            _selectedComputer = null;
-            _pendingComputer = null;
-            _vm.SetComputerPendingReady(false);
+            IReadOnlyList<AdComputer> results;
+            using (WaitCursor())
+            {
+                results = _ad.SearchComputers(criteria);
+            }
+
             _lastComputerSearchResults = results;
             ComputerSearchResultGrid.ItemsSource = results;
-            ComputerDetailBox.Text = string.Empty;
-            ComputerGroupListBox.Text = string.Empty;
+            ClearComputerDetail();
             var exceeded = results.Count >= _policy.MaxSearchResults;
             OutputBox.Text = exceeded
                 ? $"コンピュータ検索結果: {results.Count}件（上限 {_policy.MaxSearchResults} 件に達しました。検索条件を絞り込んでください）"
@@ -1335,19 +1379,27 @@ public partial class MainWindow : Window
     private void ComputerSearchResultGrid_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
         _selectedComputer = ComputerSearchResultGrid.SelectedItem as AdComputer;
-        _pendingComputer = null;
         _vm.SetComputerPendingReady(false);
         _computerRevertMemoText = string.Empty;
         CopyComputerRevertMemoButton.IsEnabled = false;
-        if (_selectedComputer is null) return;
+        if (_selectedComputer is null)
+        {
+            // 検索し直したときに前のコンピュータの値が編集欄に残らないようにする。
+            ClearComputerDetail();
+            EvaluateComputerEditability();
+            return;
+        }
 
-        EditComputerDescriptionBox.Text = _selectedComputer.Description;
-        ComputerDetailBox.Text = FormatComputerDetails(_selectedComputer);
+        ShowComputerDetail(_selectedComputer);
         try
         {
-            var groups = _ad.GetComputerGroups(_selectedComputer.Name)
-                .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            List<string> groups;
+            using (WaitCursor())
+            {
+                groups = _ad.GetComputerGroups(_selectedComputer.Name)
+                    .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
             ComputerGroupListBox.Text = string.Join(Environment.NewLine, groups);
             OutputBox.Text = $"コンピュータ詳細表示: {_selectedComputer.Name} / 所属グループ {groups.Count}件";
             _auditLogger.Log("ComputerDetail", _selectedComputer.Name, 1, success: true);
@@ -1363,22 +1415,20 @@ public partial class MainWindow : Window
         EvaluateComputerEditability();
     }
 
+    // 入力が変わったら差分確認をやり直してもらう（確認済みでない内容で更新させない）。
     private void ComputerDescriptionInput_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
-    {
-        if (_pendingComputer is not null)
-        {
-            _pendingComputer = null;
-            _vm.SetComputerPendingReady(false);
-        }
-    }
+        => _vm.SetComputerPendingReady(false);
 
     private void ComputerPreview_Click(object sender, RoutedEventArgs e)
     {
         if (!_vm.ComputerCanEdit || _selectedComputer is null) return;
-        _pendingComputer = _ad.BuildComputerChangeSet(_selectedComputer, EditComputerDescriptionBox.Text.Trim());
-        _vm.SetComputerPendingReady(_pendingComputer.Changes.Count > 0);
-        OutputBox.Text = FormatComputerChangePreview(_pendingComputer, "差分確認");
+        var changeSet = BuildComputerChangeSet(_selectedComputer);
+        _vm.SetComputerPendingReady(changeSet.Changes.Count > 0);
+        OutputBox.Text = FormatChangePreview(changeSet, "対象コンピュータ");
     }
+
+    private ChangeSet BuildComputerChangeSet(AdComputer computer)
+        => _ad.BuildComputerChangeSet(computer, EditComputerDescriptionBox.Text.Trim());
 
     private void CopyComputerRevertMemo_Click(object sender, RoutedEventArgs e)
         => CopyToClipboard(_computerRevertMemoText);
@@ -1429,7 +1479,7 @@ public partial class MainWindow : Window
 
         if (!ConfirmProceedWithoutAuditLog()) return;
 
-        var changeSet = _ad.BuildComputerChangeSet(selectedComputer, EditComputerDescriptionBox.Text.Trim());
+        var changeSet = BuildComputerChangeSet(selectedComputer);
 
         var emptyUpdates = changeSet.Changes.Where(c => string.IsNullOrWhiteSpace(c.After)).ToList();
         if (emptyUpdates.Count > 0)
@@ -1476,7 +1526,7 @@ public partial class MainWindow : Window
                 return;
             }
 
-            var ouMatched = _policy.EffectiveComputerOuDns.Any(ou => IsUnderOu(currentComputer.DistinguishedName, ou));
+            var ouMatched = _policy.EffectiveComputerOuDns.Any(ou => LdapText.IsUnderOu(currentComputer.DistinguishedName, ou));
             if (!ouMatched)
             {
                 OutputBox.Text = "対象コンピュータが許可OU外のため更新できません。（更新前の再確認結果）";
@@ -1529,6 +1579,10 @@ public partial class MainWindow : Window
             try { verifiedComputer = _ad.GetComputer(currentComputer.Name); } catch { }
 
             var revertCandidate = changeSet.Changes.ToDictionary(c => c.Field, c => c.Before);
+            var verifiedValues = verifiedComputer is null ? null : new Dictionary<string, string>
+            {
+                ["description"] = verifiedComputer.Description
+            };
 
             var auditEntry = new WriteAuditEntry
             {
@@ -1544,10 +1598,7 @@ public partial class MainWindow : Window
                 TargetDn = currentComputer.DistinguishedName,
                 Changes = changeSet.Changes,
                 Success = true,
-                VerifiedAfterUpdate = verifiedComputer is null ? null : new Dictionary<string, string>
-                {
-                    ["description"] = verifiedComputer.Description
-                },
+                VerifiedAfterUpdate = verifiedValues,
                 RevertCandidate = revertCandidate,
                 AllowedTargetOuMatched = true,
                 ExcludedAccountMatched = false
@@ -1561,15 +1612,15 @@ public partial class MainWindow : Window
                     $"target={currentComputer.Name} write-audit.jsonl への保存失敗");
 
             _selectedComputer = verifiedComputer ?? currentComputer;
-            EditComputerDescriptionBox.Text = _selectedComputer.Description;
-            ComputerDetailBox.Text = FormatComputerDetails(_selectedComputer);
-            _pendingComputer = null;
+            ShowComputerDetail(_selectedComputer);
             _vm.SetComputerPendingReady(false);
 
-            _computerRevertMemoText = BuildComputerRevertMemo(currentComputer.Name, revertCandidate);
+            _computerRevertMemoText = BuildRevertMemo($"{currentComputer.Name}（コンピュータ）", revertCandidate);
             CopyComputerRevertMemoButton.IsEnabled = true;
 
-            OutputBox.Text = BuildComputerSuccessOutput(currentComputer, changeSet, verifiedComputer, auditSaved);
+            OutputBox.Text = BuildSuccessOutput(
+                $"{currentComputer.Name}（{currentComputer.DnsHostName}）",
+                currentComputer.DistinguishedName, changeSet, verifiedValues, auditSaved);
         }
         finally
         {
@@ -1583,7 +1634,7 @@ public partial class MainWindow : Window
         if (!_vm.IsReadOnlyMode) { ApplyComputerEditability(false, "DirectoryReadOnly モードが必要です"); return; }
         if (!_vm.IsEditSessionActive) { ApplyComputerEditability(false, "編集セッション未開始（ログインしてください）"); return; }
         if (_policy.EffectiveComputerOuDns.Count == 0) { ApplyComputerEditability(false, "AllowedComputerOuDns / AllowedTargetOuDns 未設定のため更新不可"); return; }
-        if (!_policy.EffectiveComputerOuDns.Any(ou => IsUnderOu(_selectedComputer.DistinguishedName, ou))) { ApplyComputerEditability(false, "対象コンピュータが許可OU外"); return; }
+        if (!_policy.EffectiveComputerOuDns.Any(ou => LdapText.IsUnderOu(_selectedComputer.DistinguishedName, ou))) { ApplyComputerEditability(false, "対象コンピュータが許可OU外"); return; }
         if (_policy.ExcludedComputerNames.Any(x => string.Equals(x, _selectedComputer.Name, StringComparison.OrdinalIgnoreCase))) { ApplyComputerEditability(false, "除外コンピュータ名のため更新不可"); return; }
         ApplyComputerEditability(true, string.Empty);
     }
@@ -1598,6 +1649,20 @@ public partial class MainWindow : Window
     {
         _lastComputerSearchResults = Array.Empty<AdComputer>();
         ComputerSearchResultGrid.ItemsSource = Array.Empty<AdComputer>();
+        ClearComputerDetail();
+    }
+
+    private void ShowComputerDetail(AdComputer computer)
+    {
+        EditComputerDescriptionBox.Text = computer.Description;
+        ComputerDetailBox.Text = FormatComputerDetails(computer);
+    }
+
+    private void ClearComputerDetail()
+    {
+        _selectedComputer = null;
+        _vm.SetComputerPendingReady(false);
+        EditComputerDescriptionBox.Text = string.Empty;
         ComputerDetailBox.Text = string.Empty;
         ComputerGroupListBox.Text = string.Empty;
     }
@@ -1629,70 +1694,6 @@ public partial class MainWindow : Window
         return string.Join(Environment.NewLine, lines);
     }
 
-    private static string FormatComputerChangePreview(ChangeSet cs, string operation)
-    {
-        if (cs.Changes.Count == 0) return "差分なし（更新不要）";
-        var lines = new List<string> { $"対象コンピュータ: {cs.TargetSamAccountName}（{cs.TargetDisplayName}）", $"操作: {operation}" };
-        lines.AddRange(cs.Changes.Select(c => $"- {c.Field}（{c.LdapAttribute}）: 「{c.Before}」→「{c.After}」"));
-        return string.Join(Environment.NewLine, lines);
-    }
-
-    private static string BuildComputerSuccessOutput(AdComputer target, ChangeSet changeSet, AdComputer? verifiedComputer, bool auditSaved)
-    {
-        var lines = new List<string>
-        {
-            $"更新成功: {target.Name}（{target.DnsHostName}）",
-            string.Empty,
-            "対象DN:",
-            $"  {target.DistinguishedName}",
-            string.Empty,
-            "更新内容:"
-        };
-
-        foreach (var change in changeSet.Changes)
-        {
-            var verifiedVal = verifiedComputer is null ? "（AD再取得失敗）"
-                : change.LdapAttribute == "description" ? verifiedComputer.Description : "（不明）";
-            lines.Add($"  - {change.Field}");
-            lines.Add($"    変更前: {change.Before}");
-            lines.Add($"    変更後: {change.After}");
-            lines.Add($"    AD再取得: {verifiedVal}");
-        }
-
-        if (verifiedComputer is null)
-        {
-            lines.Add(string.Empty);
-            lines.Add("※ 更新後のAD再取得に失敗しました。ADUCで手動確認してください。");
-        }
-
-        lines.Add(string.Empty);
-        lines.Add("戻し候補（変更前の値）:");
-        foreach (var change in changeSet.Changes)
-            lines.Add($"  {change.Field} = {change.Before}");
-        lines.Add("  ↑「戻し用メモをコピー」ボタンでクリップボードにコピーできます");
-
-        lines.Add(string.Empty);
-        lines.Add(auditSaved
-            ? "監査ログ: write-audit.jsonl に保存済み"
-            : "監査ログ: ⚠ write-audit.jsonl への保存に失敗しました。管理者に連絡してください。");
-
-        return string.Join(Environment.NewLine, lines);
-    }
-
-    private static string BuildComputerRevertMemo(string computerName, Dictionary<string, string> revertValues)
-    {
-        var lines = new List<string>
-        {
-            $"戻し候補メモ (ManageAdTool v{AppInfo.Version} - Computer)",
-            $"対象コンピュータ: {computerName}",
-            $"記録日時: {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}",
-            "戻し値:"
-        };
-        foreach (var kv in revertValues)
-            lines.Add($"  {kv.Key} = {kv.Value}");
-        return string.Join(Environment.NewLine, lines);
-    }
-
     private void LogComputerWriteFailure(ChangeSet changeSet, string targetDn, string editorUser, string error,
         bool ouMatched, bool excludedMatched)
     {
@@ -1717,25 +1718,18 @@ public partial class MainWindow : Window
     }
 
     private static string BuildComputerSearchResultsCsv(IEnumerable<AdComputer> computers)
-    {
-        var lines = new List<string>
-        {
-            string.Join(",", new[]
+        => BuildCsv(
+            new[]
             {
                 "Name", "SamAccountName", "DNSHostName", "OperatingSystem", "Description",
                 "Enabled", "DistinguishedName", "LastLogon", "WhenCreated", "WhenChanged"
-            }.Select(CsvEscape))
-        };
-
-        lines.AddRange(computers.Select(c => string.Join(",", new[]
-        {
-            c.Name, c.SamAccountName, c.DnsHostName, c.OperatingSystem, c.Description,
-            FormatBool(c.Enabled), c.DistinguishedName,
-            FormatDateTime(c.LastLogonAt), FormatDateTime(c.WhenCreated), FormatDateTime(c.WhenChanged)
-        }.Select(CsvEscape))));
-
-        return string.Join(Environment.NewLine, lines) + Environment.NewLine;
-    }
+            },
+            computers.Select(c => new[]
+            {
+                c.Name, c.SamAccountName, c.DnsHostName, c.OperatingSystem, c.Description,
+                FormatBool(c.Enabled), c.DistinguishedName,
+                FormatDateTime(c.LastLogonAt), FormatDateTime(c.WhenCreated), FormatDateTime(c.WhenChanged)
+            }));
 
     private static string FormatComputerCriteria(AdComputerSearchCriteria criteria)
     {
@@ -1748,31 +1742,52 @@ public partial class MainWindow : Window
     private void OpSearch_Click(object sender, RoutedEventArgs e)
     {
         var keyword = OpSearchBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(keyword))
+        if (string.IsNullOrWhiteSpace(keyword) || keyword.Length <= 1)
         {
+            OutputBox.Text = "検索語は2文字以上入力してください";
             OpSearchResultGrid.ItemsSource = null;
+            ClearOperationSupportDetail();
             return;
         }
 
         try
         {
-            var results = _ad.SearchUsers(new AdUserSearchCriteria { Keyword = keyword });
+            IReadOnlyList<AdUser> results;
+            using (WaitCursor())
+            {
+                results = _ad.SearchUsers(new AdUserSearchCriteria { Keyword = keyword });
+            }
+
             OpSearchResultGrid.ItemsSource = results.ToList();
+            ClearOperationSupportDetail();
+            OutputBox.Text = $"オペレーション支援 検索結果: {results.Count}件";
             _auditLogger.Log("OpUserSearch", keyword, results.Count, true);
         }
-        catch
+        catch (Exception ex)
         {
-            MessageBox.Show("ユーザー検索に失敗しました。ネットワーク接続またはAD設定を確認してください。", "検索エラー", MessageBoxButton.OK, MessageBoxImage.Warning);
+            OpSearchResultGrid.ItemsSource = null;
+            ClearOperationSupportDetail();
+            OutputBox.Text = "ユーザー検索に失敗しました。ネットワーク接続またはAD設定を確認してください。";
+            _auditLogger.Log("OpUserSearch", keyword, 0, false, FormatErrorForLog(ex));
         }
     }
 
     private void OpSearchResultGrid_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
+        // 選択が外れたときに前のユーザーの変更予定が残ると、別ユーザーのサマリーを作ってしまう。
+        ClearOperationSupportDetail();
         if (OpSearchResultGrid.SelectedItem is not AdUser selected) return;
 
         try
         {
-            var user = _ad.GetUser(selected.SamAccountName) ?? selected;
+            AdUser user;
+            IReadOnlyList<string> groups;
+            using (WaitCursor())
+            {
+                user = _ad.GetUser(selected.SamAccountName) ?? selected;
+                groups = _ad.GetUserGroups(user.SamAccountName);
+            }
+
             _opSelectedUser = user;
 
             OpCurrentSamBox.Text = user.SamAccountName;
@@ -1786,21 +1801,39 @@ public partial class MainWindow : Window
             OpNewGivenNameBox.Text = user.GivenName;
             OpNewMailBox.Text = user.Mail;
 
-            var groups = _ad.GetUserGroups(user.SamAccountName);
-            OpCurrentGroupsBox.Text = string.Join(Environment.NewLine, groups.OrderBy(g => g));
-
-            _opGroupAddPlanned.Clear();
-            _opGroupRemovePlanned.Clear();
-            OpGroupAddList.ItemsSource = null;
-            OpGroupRemoveList.ItemsSource = null;
-            OpSummaryBox.Text = string.Empty;
+            OpCurrentGroupsBox.Text = string.Join(Environment.NewLine, groups.OrderBy(g => g, StringComparer.OrdinalIgnoreCase));
 
             _auditLogger.Log("OpUserDetail", user.SamAccountName, 1, true);
         }
         catch
         {
+            ClearOperationSupportDetail();
             MessageBox.Show("ユーザー詳細の取得に失敗しました。ネットワーク接続を確認してください。", "エラー", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
+    }
+
+    /// <summary>対象ユーザーの表示と変更予定をすべて消す（対象未選択の状態に戻す）。</summary>
+    private void ClearOperationSupportDetail()
+    {
+        _opSelectedUser = null;
+
+        OpCurrentSamBox.Text = string.Empty;
+        OpCurrentDisplayNameBox.Text = string.Empty;
+        OpCurrentMailBox.Text = string.Empty;
+        OpCurrentSurnameBox.Text = string.Empty;
+        OpCurrentGivenNameBox.Text = string.Empty;
+        OpCurrentGroupsBox.Text = string.Empty;
+
+        OpNewDisplayNameBox.Text = string.Empty;
+        OpNewSurnameBox.Text = string.Empty;
+        OpNewGivenNameBox.Text = string.Empty;
+        OpNewMailBox.Text = string.Empty;
+
+        _opGroupAddPlanned.Clear();
+        _opGroupRemovePlanned.Clear();
+        SetListItems(OpGroupAddList, _opGroupAddPlanned);
+        SetListItems(OpGroupRemoveList, _opGroupRemovePlanned);
+        OpSummaryBox.Text = string.Empty;
     }
 
     private void OpAddToGroupAdds_Click(object sender, RoutedEventArgs e)
@@ -1818,8 +1851,7 @@ public partial class MainWindow : Window
             return;
         }
         _opGroupAddPlanned.Add(name);
-        OpGroupAddList.ItemsSource = null;
-        OpGroupAddList.ItemsSource = _opGroupAddPlanned.ToList();
+        SetListItems(OpGroupAddList, _opGroupAddPlanned);
         OpGroupAddInputBox.Clear();
     }
 
@@ -1838,8 +1870,7 @@ public partial class MainWindow : Window
             return;
         }
         _opGroupRemovePlanned.Add(name);
-        OpGroupRemoveList.ItemsSource = null;
-        OpGroupRemoveList.ItemsSource = _opGroupRemovePlanned.ToList();
+        SetListItems(OpGroupRemoveList, _opGroupRemovePlanned);
         OpGroupRemoveInputBox.Clear();
     }
 
@@ -1848,8 +1879,7 @@ public partial class MainWindow : Window
         var idx = OpGroupAddList.SelectedIndex;
         if (idx < 0 || idx >= _opGroupAddPlanned.Count) return;
         _opGroupAddPlanned.RemoveAt(idx);
-        OpGroupAddList.ItemsSource = null;
-        OpGroupAddList.ItemsSource = _opGroupAddPlanned.ToList();
+        SetListItems(OpGroupAddList, _opGroupAddPlanned);
     }
 
     private void OpRemoveFromGroupRemoves_Click(object sender, RoutedEventArgs e)
@@ -1857,8 +1887,7 @@ public partial class MainWindow : Window
         var idx = OpGroupRemoveList.SelectedIndex;
         if (idx < 0 || idx >= _opGroupRemovePlanned.Count) return;
         _opGroupRemovePlanned.RemoveAt(idx);
-        OpGroupRemoveList.ItemsSource = null;
-        OpGroupRemoveList.ItemsSource = _opGroupRemovePlanned.ToList();
+        SetListItems(OpGroupRemoveList, _opGroupRemovePlanned);
     }
 
     private void OpGenerateSummary_Click(object sender, RoutedEventArgs e)
@@ -1910,7 +1939,7 @@ public partial class MainWindow : Window
 
         try
         {
-            Mouse.OverrideCursor = Cursors.Wait;
+            using var wait = WaitCursor();
             _lastInactiveDays = days;
             var isComputer = InactiveTargetComboBox.SelectedIndex == 1;
             _lastInactiveWasComputer = isComputer;
@@ -1947,10 +1976,6 @@ public partial class MainWindow : Window
             InactiveStatusText.Text = "未ログイン確認に失敗しました。ネットワーク接続またはAD設定を確認してください。";
             OutputBox.Text = InactiveStatusText.Text;
             _auditLogger.Log("InactiveSearchError", $"days={days}", 0, false, FormatErrorForLog(ex));
-        }
-        finally
-        {
-            Mouse.OverrideCursor = null;
         }
     }
 
@@ -1993,30 +2018,20 @@ public partial class MainWindow : Window
     }
 
     private static string BuildInactiveUsersCsv(IEnumerable<AdUser> users)
-    {
-        var lines = new List<string>
-        {
-            string.Join(",", new[] { "SamAccountName", "DisplayName", "Mail", "LastLogonTimestamp", "Enabled", "DistinguishedName" }.Select(CsvEscape))
-        };
-        lines.AddRange(users.Select(u => string.Join(",", new[]
-        {
-            u.SamAccountName, u.DisplayName, u.Mail, FormatDateTime(u.LastLogonAt), FormatBool(u.Enabled), u.DistinguishedName
-        }.Select(CsvEscape))));
-        return string.Join(Environment.NewLine, lines) + Environment.NewLine;
-    }
+        => BuildCsv(
+            new[] { "SamAccountName", "DisplayName", "Mail", "LastLogonTimestamp", "Enabled", "DistinguishedName" },
+            users.Select(u => new[]
+            {
+                u.SamAccountName, u.DisplayName, u.Mail, FormatDateTime(u.LastLogonAt), FormatBool(u.Enabled), u.DistinguishedName
+            }));
 
     private static string BuildInactiveComputersCsv(IEnumerable<AdComputer> computers)
-    {
-        var lines = new List<string>
-        {
-            string.Join(",", new[] { "Name", "DNSHostName", "OperatingSystem", "LastLogonTimestamp", "Enabled", "DistinguishedName" }.Select(CsvEscape))
-        };
-        lines.AddRange(computers.Select(c => string.Join(",", new[]
-        {
-            c.Name, c.DnsHostName, c.OperatingSystem, FormatDateTime(c.LastLogonAt), FormatBool(c.Enabled), c.DistinguishedName
-        }.Select(CsvEscape))));
-        return string.Join(Environment.NewLine, lines) + Environment.NewLine;
-    }
+        => BuildCsv(
+            new[] { "Name", "DNSHostName", "OperatingSystem", "LastLogonTimestamp", "Enabled", "DistinguishedName" },
+            computers.Select(c => new[]
+            {
+                c.Name, c.DnsHostName, c.OperatingSystem, FormatDateTime(c.LastLogonAt), FormatBool(c.Enabled), c.DistinguishedName
+            }));
 
     // ─── GPOシミュレーション ─────────────────────────────────────────────────
 
@@ -2050,7 +2065,7 @@ public partial class MainWindow : Window
 
         try
         {
-            Mouse.OverrideCursor = Cursors.Wait;
+            using var wait = WaitCursor();
             var results = _ad.SimulateGpo(
                 kind != 1 ? userSam : null,
                 kind != 0 ? computerName : null);
@@ -2067,12 +2082,8 @@ public partial class MainWindow : Window
             _lastGpoResults = Array.Empty<GpoSimulationResult>();
             GpoResultGrid.ItemsSource = null;
             OutputBox.Text = "GPOシミュレーションに失敗しました。ネットワーク接続またはAD設定を確認してください。";
+            // 失敗は GpoSimulationError だけに記録する（成功時と同じ形式で 0 件を記録すると実施済みに見えるため）。
             _auditLogger.Log("GpoSimulationError", targetDesc, 0, false, FormatErrorForLog(ex));
-            _auditLogger.LogGpoSimulation(Executor, kind != 1 ? userSam : string.Empty, kind != 0 ? computerName : string.Empty, simType, 0);
-        }
-        finally
-        {
-            Mouse.OverrideCursor = null;
         }
     }
 
@@ -2132,37 +2143,28 @@ public partial class MainWindow : Window
         return sb.ToString().TrimEnd();
     }
 
-    private static string BuildGpoResultsPlainTable(IEnumerable<GpoSimulationResult> results)
-    {
-        var lines = new List<string>
-        {
-            string.Join("\t", new[] { "GPO名", "GPO ID", "適用対象", "リンク先OU", "有効", "強制適用", "備考" })
-        };
-        lines.AddRange(results.Select(r => string.Join("\t", new[]
+    private static readonly string[] GpoColumnHeaders =
+        { "GPO名", "GPO ID", "適用対象", "リンク先OU", "有効", "強制適用", "備考" };
+
+    private static IReadOnlyList<string> ToGpoColumns(GpoSimulationResult r)
+        => new[]
         {
             r.GpoName, r.GpoId, r.AppliesTo, r.LinkedOuDn,
             r.LinkEnabled ? "はい" : "いいえ",
             r.Enforced ? "はい" : "いいえ",
             r.Remarks
-        })));
+        };
+
+    /// <summary>Excel へ貼り付けやすいタブ区切りテキスト（列と順序は CSV 出力と同じ）。</summary>
+    private static string BuildGpoResultsPlainTable(IEnumerable<GpoSimulationResult> results)
+    {
+        var lines = new List<string> { string.Join("\t", GpoColumnHeaders) };
+        lines.AddRange(results.Select(r => string.Join("\t", ToGpoColumns(r))));
         return string.Join(Environment.NewLine, lines);
     }
 
     private static string BuildGpoResultsCsv(IEnumerable<GpoSimulationResult> results)
-    {
-        var lines = new List<string>
-        {
-            string.Join(",", new[] { "GPO名", "GPO ID", "適用対象", "リンク先OU", "有効", "強制適用", "備考" }.Select(CsvEscape))
-        };
-        lines.AddRange(results.Select(r => string.Join(",", new[]
-        {
-            r.GpoName, r.GpoId, r.AppliesTo, r.LinkedOuDn,
-            r.LinkEnabled ? "はい" : "いいえ",
-            r.Enforced ? "はい" : "いいえ",
-            r.Remarks
-        }.Select(CsvEscape))));
-        return string.Join(Environment.NewLine, lines) + Environment.NewLine;
-    }
+        => BuildCsv(GpoColumnHeaders, results.Select(ToGpoColumns));
 
     private string BuildOperationSummary()
     {
@@ -2262,7 +2264,12 @@ public partial class MainWindow : Window
 
         try
         {
-            var entries = LogReader.ReadLog(path, _policy.MaxLogDisplayRows);
+            IReadOnlyList<LogEntry> entries;
+            using (WaitCursor())
+            {
+                entries = LogReader.ReadLog(path, _policy.MaxLogDisplayRows);
+            }
+
             _loadedLogEntries = entries;
             _filteredLogEntries = entries;
             LogGrid.ItemsSource = _filteredLogEntries;
@@ -2348,8 +2355,14 @@ public partial class MainWindow : Window
 
         var filtered = _loadedLogEntries.Where(x =>
         {
-            if (start.HasValue && x.Timestamp.HasValue && x.Timestamp.Value.LocalDateTime < start.Value) return false;
-            if (end.HasValue && x.Timestamp.HasValue && x.Timestamp.Value.LocalDateTime >= end.Value) return false;
+            if (start.HasValue || end.HasValue)
+            {
+                // 日時が読めない行（解析エラー行など）は日付で絞り込めないため、期間指定時は除外する。
+                if (!x.Timestamp.HasValue) return false;
+                var timestamp = x.Timestamp.Value.LocalDateTime;
+                if (start.HasValue && timestamp < start.Value) return false;
+                if (end.HasValue && timestamp >= end.Value) return false;
+            }
             if (successIdx == 1 && x.Success != true) return false;
             if (successIdx == 2 && x.Success != false) return false;
             if (!string.IsNullOrEmpty(actionKw) &&
@@ -2383,27 +2396,15 @@ public partial class MainWindow : Window
 
     private void SelectFirstLogEntryOrClear()
     {
-        if (_filteredLogEntries.Count == 0)
-        {
-            LogGrid.SelectedItem = null;
-            LogDetailBox.Text = string.Empty;
-            return;
-        }
-
-        LogGrid.SelectedIndex = 0;
-        if (_filteredLogEntries[0] is LogEntry entry)
-            LogDetailBox.Text = LogReader.FormatAndMaskJson(entry.RawJson);
+        LogGrid.SelectedIndex = _filteredLogEntries.Count == 0 ? -1 : 0;
+        ShowLogDetail(_filteredLogEntries.FirstOrDefault());
     }
 
     private void LogGrid_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
-    {
-        if (LogGrid.SelectedItem is not LogEntry entry)
-        {
-            LogDetailBox.Text = string.Empty;
-            return;
-        }
-        LogDetailBox.Text = LogReader.FormatAndMaskJson(entry.RawJson);
-    }
+        => ShowLogDetail(LogGrid.SelectedItem as LogEntry);
+
+    private void ShowLogDetail(LogEntry? entry)
+        => LogDetailBox.Text = entry is null ? string.Empty : LogReader.FormatAndMaskJson(entry.RawJson);
 
     private void LogCopyDetail_Click(object sender, RoutedEventArgs e)
         => CopyToClipboard(LogDetailBox.Text);
@@ -2426,16 +2427,11 @@ public partial class MainWindow : Window
     }
 
     private static string BuildLogEntriesCsv(IEnumerable<LogEntry> entries)
-    {
-        var lines = new List<string>
-        {
-            string.Join(",", new[] { "日時", "操作", "対象", "実行者・編集者", "成否", "備考", "種別" }.Select(CsvEscape))
-        };
-        lines.AddRange(entries.Select(entry => string.Join(",", new[]
-        {
-            entry.TimestampDisplay, entry.Action, entry.Target, entry.ExecutorDisplay,
-            entry.SuccessDisplay, entry.DetailSummary, entry.TargetType
-        }.Select(CsvEscape))));
-        return string.Join(Environment.NewLine, lines) + Environment.NewLine;
-    }
+        => BuildCsv(
+            new[] { "日時", "操作", "対象", "実行者・編集者", "成否", "備考", "種別" },
+            entries.Select(entry => new[]
+            {
+                entry.TimestampDisplay, entry.Action, entry.Target, entry.ExecutorDisplay,
+                entry.SuccessDisplay, entry.DetailSummary, entry.TargetType
+            }));
 }
